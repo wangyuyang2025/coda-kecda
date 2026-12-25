@@ -1,0 +1,16 @@
+{
+  "name": "Coda 课达",
+  "short_name": "课达",
+  "lang": "zh-CN",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "prefer_related_applications": false,
+  "display": "standalone",
+  "theme_color": "#f2f2f7",
+  "background_color": "#f2f2f7",
+  "icons": [
+    {"src":"/icon.svg","sizes":"any","type":"image/svg+xml"},
+    {"src":"/icon.png","sizes":"180x180","type":"image/png"}
+  ]
+}

@@ -7,3 +7,14 @@ xcuserdata/
 *.xcuserstate
 __pycache__/
 .DS_Store
+
+# 独立网页部署
+.env*
+*.db
+*.db-*
+*.key
+*.pem
+*.crt
+.coda-web/
+data/
+backups/
