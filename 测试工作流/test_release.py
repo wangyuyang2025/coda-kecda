@@ -74,6 +74,34 @@ class Release(unittest.TestCase):
         self.assertEqual(one.post('status',{}),two.post('status',{}))
         self.assertEqual(self.run_cli('coda.py','requests').strip(),'')
 
+    def test_status_pair(self):
+        from connect import mcp
+        import io
+        keys = {}
+        class Store:
+            def get_password(self,*k): return keys.get(k)
+            def set_password(self,s,a,v): keys[s,a]=v
+            def delete_password(self,*k): del keys[k]
+        def call(tool):
+            request = dict(id=1,method='tools/call',params=dict(name='coda_'+tool,arguments={}))
+            with patch('sys.stdin',io.StringIO(json.dumps(request))), patch('sys.stdout',new_callable=io.StringIO) as stream:
+                mcp(Client(self.url,'Studio'),Store())
+                raw = stream.getvalue()
+            self.assertNotIn('secret',raw)
+            return json.loads(raw)['result']
+        self.assertTrue(call('payment')['isError'])
+        def status(): return json.loads(call('status')['content'][0]['text'])
+        first = status()
+        self.assertFalse(first['connected'])
+        self.assertEqual(first['code'],status()['code'])
+        req = json.loads(self.run_cli('coda.py','requests'))
+        self.assertEqual(req['code'],first['code'])
+        self.run_cli('coda.py','approve','--rid',req['rid'],'--role','view')
+        granted = status()
+        self.assertEqual(granted['role'],'view')
+        self.assertEqual(granted,status())
+        self.assertEqual(len(keys),1)
+
     def test_studio(self):
         guest = Client(self.url,'guest')
         with self.assertRaisesRegex(ValueError,'401'):

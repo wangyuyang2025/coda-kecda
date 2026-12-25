@@ -64,6 +64,31 @@ class Client:
             return
         raise ValueError('申请超时')
 
+    def connect_once(self, store):
+        """Only coda_status can start pairing. Never replay an earlier write."""
+        account = self.url+' '+self.name
+        service = 'greattree.coda.device'
+        pending = 'greattree.coda.pending'
+        self.key = store.get_password(service, account)
+        if self.key:
+            return None
+        value = store.get_password(pending, account)
+        if value:
+            req = json.loads(value)
+            result = self.post('claim',{k:req[k] for k in ('secret','rid')})['data']
+            if result['status']!='waiting':
+                store.delete_password(pending,account)
+                if result['status']!='approved' or result['role'] not in ('view','full'):
+                    raise ValueError('申请已结束，请向老师确认后重新连接')
+                store.set_password(service,account,result['key'])
+                self.key = result['key']
+                return None
+        else:
+            req = self.post('request',dict(name=self.name))['data']
+            store.set_password(pending,account,json.dumps(req))
+        return dict(connected=False,device='AI · '+self.name,code=req['code'],
+                    message='请老师到课达「教务」核对设备名和六位申请码。批准后再调用 coda_status，不要自动记账。')
+
     def tools(self):
         conn = self.connection(self.host, timeout=15)
         try:
@@ -76,7 +101,7 @@ class Client:
             conn.close()
 
 
-def mcp(client):
+def mcp(client,store=None):
     tools = client.tools()
     for line in sys.stdin:
         reply = {'jsonrpc':'2.0','id':None}
@@ -96,7 +121,14 @@ def mcp(client):
                 result = dict(tools=list(tools.values()))
             elif method=='tools/call' and params['name'].startswith('coda_') and params['name'][5:] in tools:
                 try:
-                    data = client.post(params['name'][5:],params.get('arguments',{}))
+                    tool = params['name'][5:]
+                    data = None
+                    if store is not None and not client.key:
+                        if tool!='status':
+                            raise ValueError('请先调用 coda_status 连接课达。原操作未执行。')
+                        data = client.connect_once(store)
+                    if data is None:
+                        data = client.post(tool,params.get('arguments',{}))
                     result = dict(content=[dict(type='text',text=json.dumps(data,ensure_ascii=False))])
                 except (ValueError,OSError,http.client.HTTPException) as e:
                     result = dict(isError=True,content=[dict(type='text',text=str(e))])
@@ -126,8 +158,9 @@ def main():
         if args.forget:
             keyring.delete_password('greattree.coda.device',client.url+' '+client.name)
             return
-        if args.mcp and not keyring.get_password('greattree.coda.device',client.url+' '+client.name):
-            raise SystemExit('请先在终端去掉 --mcp 完成授权')
+        if args.mcp:
+            client.key = keyring.get_password('greattree.coda.device',client.url+' '+client.name)
+            return mcp(client,keyring)
         client.login(keyring)
     if args.mcp:
         return mcp(client)
