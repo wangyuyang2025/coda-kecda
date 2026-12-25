@@ -450,7 +450,7 @@ def cmd_record(a: argparse.Namespace) -> None:
                 raise bad("请求正文不是 JSON")
             if not isinstance(d, dict):
                 raise bad("请求正文要是 JSON 对象")
-            extra = sorted(set(d) - {"student", "date", "body"})
+            extra = sorted(set(d) - {"student", "date", "body", "expected"})
             if extra:
                 raise bad("不认识的参数：" + "、".join(extra))
             for k in ("student", "date", "body"):
@@ -461,7 +461,7 @@ def cmd_record(a: argparse.Namespace) -> None:
             if a.student is None or a.date is None or a.body is None:
                 raise bad("要写 --student、--date、--body（body 空 = 清掉这格）")
             st, date, body = a.student, a.date, a.body
-        r = core.set_slot(conn, st, date, body)
+        r = core.set_slot(conn, st, date, body, d.get("expected") if a.json is not None else None)
 
         def t_set(r):
             if r["unchanged"]:
@@ -1320,7 +1320,8 @@ def _beijing() -> None:
     if not os.environ.get("TZ"):
         os.environ["TZ"] = core.BJ_TZ
         import time
-        time.tzset()
+        if hasattr(time,'tzset'):
+            time.tzset()
 
 
 def _try(raw: List[str]) -> Optional[int]:

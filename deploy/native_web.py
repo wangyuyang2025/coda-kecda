@@ -17,7 +17,7 @@ from urllib.parse import urlsplit, parse_qs
 
 WEB = Path(__file__).resolve().parents[1] / 'mac/网页'
 ROUTES = {'/':'today', '/week':'week', '/hours':'hours', '/admin':'admin'}
-ASSETS = {'/classroom.js':'classroom.js', '/native.js':'native.js', '/queue.js':'queue.js',
+ASSETS = {'/offline-sw.js':'offline-sw.js','/offline.js':'offline.js','/classroom.js':'classroom.js', '/native.js':'native.js', '/queue.js':'queue.js',
           '/app.webmanifest':'app.webmanifest', '/icon.png':'手机网页图标.png',
           '/icon.svg':'../程序/图标.svg'}
 TYPES = {'.js':'application/javascript', '.webmanifest':'application/manifest+json',
@@ -31,6 +31,10 @@ ALLOWED = re.compile(r'/v1/(status|students(/(add|enroll|pause|resume|remove|ren
 
 
 class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        self.request.settimeout(35)
+        super().setup()
+
     def log_message(self, *args):
         pass
 
@@ -163,6 +167,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self.path.startswith('/') or self.path.startswith('//'):
             return self.reply(400,b'{}')
         path=urlsplit(self.path).path
+        if path in ('/favicon.ico','/apple-touch-icon.png'):
+            path='/icon.png'
+        if hasattr(self.server,'lan') and path in ('/Coda-Local.crt','/lan-qr.png') and self.command=='GET':
+            return self.server.lan.asset(self,path)
         if path in ROUTES and self.command=='GET':
             html = (WEB/'课堂.html').read_text().replace('@@NAV@@',
                 '<div id="workspace" data-view="'+ROUTES[path]+'"><nav class="coda-nav tabs"></nav></div>')
@@ -170,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
                                 + (WEB/'课堂.css').read_text() + '</style><main class="workspace-main">')
             html=html.replace('<main class="workspace-main">','<main class="workspace-main" data-device-cookie="1">')
             html=html.replace('<meta charset="utf-8">','<meta charset="utf-8"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="课达">')
-            html += '<script src="/queue.js"></script><script src="/native.js"></script><script src="/classroom.js"></script>'
+            html += '<script src="/queue.js"></script><script src="/offline.js"></script><script src="/native.js"></script><script src="/classroom.js"></script>'
             return self.reply(200, html.encode(), 'text/html; charset=utf-8')
         if path in ASSETS and self.command=='GET':
             f=WEB/ASSETS[path]
@@ -182,6 +190,8 @@ class Handler(BaseHTTPRequestHandler):
         if (self.headers.get('X-Coda-Web') != '1' or self.headers.get('Authorization')
                 or self.headers.get('Sec-Fetch-Site','same-origin')!='same-origin'):
             return self.reply(403,b'{}')
+        if path=='/v1/web/lan' and hasattr(self.server,'lan'):
+            return self.server.lan.handle(self)
         if path=='/v1/web/logout' and self.command=='POST':
             self.logout=True
             return self.reply(200,b'{"ok":true}')
@@ -237,6 +247,11 @@ class Handler(BaseHTTPRequestHandler):
             conn.request(self.command,'/v1/hours/book' if receipt_query else self.path,body,headers)
             result = conn.getresponse()
             raw = result.read()
+            if path=='/v1/status' and result.status==200:
+                obj=json.loads(raw)
+                obj['instance']=self.server.instance
+                obj['localDesktop']=hasattr(self.server,'lan')
+                raw=json.dumps(obj).encode()
             if receipt_query:
                 # history 缺少金额。沿用当前设备权限，只回传指定学生这一笔的金额。
                 if result.status != 200:
@@ -265,10 +280,11 @@ class Pinned(http.client.HTTPSConnection):
             raise ssl.SSLError('课达服务证书已变更')
 
 
-def build(port,origin,spool,connect):
+def build(port,origin,spool,connect,host="127.0.0.1"):
     spool.mkdir(parents=True,exist_ok=True,mode=0o700)
-    srv=ThreadingHTTPServer(('127.0.0.1',port),Handler)
+    srv=ThreadingHTTPServer((host,port),Handler)
     srv.origin=origin
+    srv.instance=None
     srv.spool=spool
     srv.quota=threading.Lock()
     srv.locks=[threading.Lock() for _ in range(32)]

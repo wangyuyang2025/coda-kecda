@@ -391,7 +391,7 @@ def make_handler(svc: Service):
             if self.command == "POST" and path == "/v1/records/set":
                 # F7：今天页那格上课内容；正文 {student,date,body} 原样交给 record set --json（三个都要是文字）
                 b = self.read_json()
-                extra = sorted(set(b) - {"student", "date", "body"})
+                extra = sorted(set(b) - {"student", "date", "body", "expected"})
                 if extra:
                     raise HttpError(400, "不认识的参数：" + "、".join(extra))
                 for k in ("student", "date", "body"):

@@ -296,7 +296,7 @@ def request(conn: sqlite3.Connection, name: Any) -> Dict[str, Any]:
         if n >= REQ_MAX_WAITING:
             conn.execute("COMMIT")
             raise bad("等待允许的电脑太多了，请稍后再试")
-        rid, secret = secrets.token_urlsafe(18), secrets.token_urlsafe(18)
+        rid, secret = "r"+secrets.token_urlsafe(18), secrets.token_urlsafe(18)
         code = "%06d" % secrets.randbelow(1000000)
         t = now()
         conn.execute("INSERT INTO pair_requests(rid,secret_hash,code6,name,created_at,expires_at,state) VALUES(?,?,?,?,?,?,'pending')",

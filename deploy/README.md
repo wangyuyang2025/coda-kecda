@@ -10,15 +10,17 @@ AI 连接器 ──┘
 
 ## 本机运行
 
-Mac 或 Linux，Python 3.9 以上，需 sqlite3、ssl、时区数据库和支持 req -addext 的 /usr/bin/openssl。Ubuntu 可安装 python3、openssl、tzdata、ca-certificates。Windows 主机使用 WSL2 的 Ubuntu，在 Linux 主目录解压，按相同步骤执行。请使用专门的普通系统用户。网页服务只用 Python 标准库。
+Mac 或 Linux，Python 3.9 以上，需 sqlite3、ssl、时区数据库和支持 req -addext 的 /usr/bin/openssl。Ubuntu 可安装 python3、openssl、tzdata、ca-certificates。Windows 使用启动课达.bat，或用 py -3 替代 python3。请使用专门的普通系统用户。网页服务只用 Python 标准库。
 
-在包含 coda.py 的目录按[首次使用](../README.md#第一次使用)启动、审批。页面等待约 3 秒后自动进入。第一台建议用本机 Chrome 或 Edge 普通窗口。不要在公共电脑保存授权。Ctrl+C 停止。下次用同一账号运行 `python3 coda.py`。第一次初始化会拒绝覆盖非空目录。若事先创建了空文件夹，可手动运行 `python3 coda.py init`。
+在包含 coda.py 的目录按[命令启动](../README.md#用命令启动)启动、审批。页面等待约 3 秒后自动进入。第一台建议用本机 Chrome 或 Edge 普通窗口。不要在公共电脑保存授权。Ctrl+C 停止。下次用同一账号运行 `python3 coda.py`。第一次初始化会拒绝覆盖非空目录。若事先创建了空文件夹，可手动运行 `python3 coda.py init`。
 
 - 默认数据路径是 `~/.coda-web`。要改位置，在启动、批准和备份的**每个终端**先执行 `export CODA_HOME="$HOME/StudioData"`。使用同一绝对路径，放在代码目录和云同步目录之外。不要让两个进程同时管理同一实例。
 - 端口冲突时用 `python3 coda.py --port 19179`，浏览器地址也换成相同端口。127.0.0.1 只供本机使用。避免在同一浏览器配置下给不同账本使用相同主机名，Cookie 不按端口隔离。
 - 没有管理设备时用 `python3 coda.py requests` 核对申请。按首页命令审批，角色可选 admin、full、view、deny。仅在受信任的主机终端操作。后续设备在网页「教务」审批。
 
 ## 让手机访问同一套课达
+
+同一 Wi-Fi 优先使用[局域网二维码和离线安装](../手机和离线.md)。下文适用于有域名和服务器、需要在工作室以外联网访问的用户。
 
 需要一台持续在线的主机、自己的域名和 HTTPS 入口。已有实例请停掉本机启动命令，保持系统用户和数据目录不变。将下方域名替换成自己的。服务始终只监听本机，勿直接对公网开放内部端口。
 

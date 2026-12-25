@@ -101,7 +101,7 @@ function installation(){
  return [action];
 }
 const search=node('input');search.type='search';search.placeholder='找学生';search.ariaLabel='找学生';
-// 四个标签共用一个文档和上传队列。只复用当前窗口内的短期列表，不存储学生数据到磁盘。
+// 四个标签共用一个文档和上传队列。离线课表由 offline.js 管理。
 const reads=new Map(), ttl=12000, tabState=new Map();
 const changes=typeof BroadcastChannel==='function'?new BroadcastChannel('coda-web-changes'):null;
 let reloadTab,ledgerAt=0,ledgerLoad,epoch=0;

@@ -19,13 +19,22 @@ window.nativeClassroom=async ui=>{
  const token=localStorage.getItem(codeKey);
  let date=today(),lastDay=date,me,write=false,admin=false,queue,serial=0;
  const auth=()=>({'X-Coda-Web':'1',...(token&&!cookieMode?{Authorization:'Bearer '+token}:{})});
+ let offline;
  async function api(path,body,extra={}){
   if(body)ui.invalidate(true);
-  const res=await fetch('/v1/'+path,{method:body?'POST':'GET',cache:'no-store',
+  const controller=typeof AbortController==='function'?new AbortController():null;
+  const timer=!body&&controller?setTimeout(()=>controller.abort(),6500):null;
+  let res;
+  try{res=await fetch('/v1/'+path,{method:body?'POST':'GET',cache:'no-store',signal:controller?.signal,
    headers:{...auth(),'Content-Type':'application/json',...extra},body:body?JSON.stringify(body):undefined});
+   if([502,503,504].includes(res.status))throw Error();
+  }catch{
+   if(token)offline?.disconnect();
+   throw Object.assign(Error('暂时连不上课达'),{network:true});
+  }finally{if(timer)clearTimeout(timer)}
   if(body)ui.invalidate(true);
   const j=await res.json();
-  if(res.status===401&&token){localStorage.removeItem(codeKey);location.reload();throw Error('授权已失效')}
+  if(res.status===401&&token){offline?.reset();localStorage.removeItem(codeKey);location.reload();throw Error('授权已失效')}
   if(!res.ok||j.ok===false)throw Error(j.error||'操作未完成，请刷新核对');
   return j.data!==undefined&&Object.keys(j).length===2?j.data:j;
  }
@@ -53,13 +62,21 @@ window.nativeClassroom=async ui=>{
   list.replaceChildren(node('h1','','连上课达'),name.wrap,request,code.wrap,button('使用配对码',async()=>register(await api('pair',{name:name.value,code:code.value}))));
  }
  if(!token)return pair();
+ offline=window.codaOffline?.(ui,api,refresh);
  let status;
  try{status=await api('status')}catch(e){
+  const saved=e.network&&offline?.recover();
+  if(saved){
+   status={instance:saved.instance,phone:saved.no,paired:[saved]};
+   try{offline.day(date)}catch{date=offline.latest()||date}
+  }else{
   if(localStorage.getItem(codeKey))list.replaceChildren(row('连接失败，点此重试',()=>location.reload(),'',e.message));
   return;
  }
+ }
  me=status.paired.find(x=>x.no===status.phone);
  if(!me)throw Error('无法确认设备权限');
+ if(offline&&status.instance)offline.bind({instance:status.instance,no:me.no,role:me.role});
  write=me.role!=='view';admin=['admin','desktop'].includes(me.role);
  const optional=(...els)=>write?els:[];
  const save=fn=>button('存下',()=>{sheet.querySelector('.error').textContent='';return fn()},'primary');
@@ -76,6 +93,11 @@ window.nativeClassroom=async ui=>{
  async function refresh(){
   const s=++serial;
   try{
+   if(offline?.away&&view!=='today'){
+    tools.replaceChildren(node('h1','','离线'));
+    list.replaceChildren(row('查看已缓存的课',()=>nav.querySelector('a').click()));
+    return;
+   }
    if(view==='today'||view==='week')await schedule(s);
    else if(view==='hours')await hours(s);
    else await office(s);
@@ -84,13 +106,22 @@ window.nativeClassroom=async ui=>{
  function jump(n){date=n?shift(date,n):today();return refresh()}
  async function schedule(s){
   const weekly=view==='week',step=weekly?7:1;
-  const d=structuredClone(await read(weekly?'schedule?week='+monday(date):'today?date='+date));
+  let d;
+  try{
+   if(offline?.away)throw Object.assign(Error(),{network:true});
+   d=structuredClone(await read(weekly?'schedule?week='+monday(date):'today?date='+date));
+   if(!weekly)offline?.remember(d,date);
+  }catch(e){
+   if(!offline||!e.network||weekly)throw e;
+   tools.replaceChildren(node('h1','','今天'),cluster(button('〈',()=>jump(-1)),button('今天',()=>jump(0)),button('〉',()=>jump(1))));
+   d=offline.day(date);
+  }
   if(s!==serial)return;
-  const left=weekly?cluster(button('固定课表',fixed),...optional(button('＋',()=>modal('新增',button('这周加一节',()=>editCourse(d)),button('约试听课',()=>trial()))))):write?cluster(button('约试听课',()=>trial())):undefined;
+  const left=weekly?cluster(button('固定课表',fixed),...optional(button('＋',()=>modal('新增',button('这周加一节',()=>editCourse(d)),button('约试听课',()=>trial()))))):write&&!offline?.away?cluster(button('约试听课',()=>trial())):undefined;
   title(weekly?(monday(date)===monday(today())?'本周课程':'课程'):date===today()?'今天':label(date),left,
    cluster(button('〈',()=>jump(-step)),button(weekly?'本周':'今天',()=>jump(0)),button('〉',()=>jump(step))));
   // today 的 tx 是按学生和日期汇总的。同一天有两节时按课程和时间核对，不能撤错。
-  if(!weekly){
+  if(!weekly&&!offline?.away){
    const repeated=new Set(d.sessions.filter(x=>x.tx.length&&d.sessions.some(y=>y!==x&&y.student===x.student)).map(x=>x.student));
    for(const student of repeated){
     const history=await query('hours/history',{student});
@@ -102,6 +133,7 @@ window.nativeClassroom=async ui=>{
    if(s!==serial)return;
   }
   list.replaceChildren();
+  if(offline?.away&&!d.sessions.length)list.append(para('这天没有缓存的课程'));
   const marks=[];
   if(!weekly&&d.counts?.gaps>0)group('',[row('过去没记的课',async()=>showGaps(await api('gaps')),String(d.counts.gaps))]);
   const lessons=weekly?[...d.courses,...d.base.filter(x=>d.cancelled.some(c=>c.course===x.course)).map(x=>({...x,cancel:true}))]:d.sessions;
@@ -114,7 +146,7 @@ window.nativeClassroom=async ui=>{
     const name=(x.name||x.student||x.students.join('、'))+(x.units===2?'　2 节':'');
     const hint=x.trial?'试听':x.cancel?'停课':weekly?Object.values(x.booked||{}).map(v=>v.status).join('、'):x.status==='没记'?'':x.status;
     const item=row(x.cancel?node('s','',name):name,()=>x.trial?trial(x):weekly?adjust(d,x):session(x),hint,span(x).replace('-','–'),colors[x.teacher]);
-    if(!weekly&&!x.trial&&write){
+    if(!weekly&&!x.trial&&write&&!offline?.away){
      x.classmates=[...new Set([x.student,...lessons.filter(y=>y.course===x.course&&y.date===x.date&&y.time===x.time).map(y=>y.student)])];
      marks.push({x,item});
     }
@@ -315,6 +347,16 @@ window.nativeClassroom=async ui=>{
   const all=await api('pair/devices');
   modal('已连的设备',...all.filter(x=>x.active).map(x=>row(x.name,()=>modal(x.name,para(roleText[x.role]),...x.no!==me.no&&x.role!=='desktop'?[confirmAction('撤销授权',()=>commit('pair/revoke',{no:x.no}))]:[]),roleText[x.role])));
  }
+ async function localPhone(enabled){
+  const data=await api('web/lan',enabled===undefined?{}:{enabled});
+  if(!data.url)return modal('手机连接',para('仅在可信的家庭或工作室网络开启。开启后会在局域网广播课达地址。'),
+    button('开启局域网',()=>localPhone(true),'primary'));
+  const image=node('img');image.src='/lan-qr.png';image.alt='课达局域网地址二维码';image.width=196;
+  const cert=link('下载本机公开证书','/Coda-Local.crt');cert.download='Coda-Local.crt';
+  const info=node('details');
+  info.append(node('summary','','第一次连接'),para('用隔空投送或数据线把证书传给手机，核对指纹后安装并信任。只信任自己的电脑。'),cert,para('SHA-256 '+data.fingerprint));
+  modal('手机连接',info,box('local-qr',image),para(data.url),button('关闭局域网',()=>localPhone(false)));
+ }
  async function office(s){
   const [students,pending]=await Promise.all([read('students'),admin?api('pair/requests'):[]]);
   if(s!==serial)return;
@@ -327,8 +369,8 @@ window.nativeClassroom=async ui=>{
    group('暂停上课',items.filter(p=>p.paused_since).map(line));
    if(!search.value)group('设备',[row('这台设备',()=>modal(me.name,para('编号 '+me.no+' · '+roleText[me.role]),para(location.host),
     button('测试连接',async()=>{const current=await api('status');modal('连接正常',para(current.version))}),
-    confirmAction('清除本机授权',async()=>{if(cookieMode)await api('web/logout',{});localStorage.removeItem(codeKey);location.reload()})),roleText[me.role]),
-    ...ui.installation(),...admin?[row('已连的设备',devices)]:[],...write?[row('上传队列',()=>queue.show())]:[]]);
+    confirmAction('清除本机授权',async()=>{if(cookieMode)await api('web/logout',{});offline?.reset();localStorage.removeItem(codeKey);location.reload()})),roleText[me.role]),
+    ...admin&&status.localDesktop?[row('手机连接',()=>localPhone())]:[],...ui.installation(),...admin?[row('已连的设备',devices)]:[],...write?[row('上传队列',()=>queue.show())]:[]]);
   });
  }
  function forLesson(items,x,names){
@@ -417,9 +459,12 @@ window.nativeClassroom=async ui=>{
   }
  }
  async function session(x){
+  if(offline?.away)return offline.lesson(x);
   const {student,date,time,course,units,teacher}=x,params={student,date};
   const records=()=>query('records',params);
-  const [notes,prep]=await Promise.all([records(),write?query('prep',{date}).catch(()=>null):{items:[]}]);
+  let notes,prep;
+  try{[notes,prep]=await Promise.all([records(),write?query('prep',{date}).catch(()=>null):{items:[]}])}
+  catch(e){if(offline&&e.network)return offline.lesson(x);throw e}
   const prev=notes.at(-1)?.text||'',key=JSON.stringify([me.no,student,date]);
   const note=field('上课内容','textarea',localStorage.getItem(key)??prev);
   note.el.rows=4;note.el.readOnly=!write;
@@ -432,15 +477,24 @@ window.nativeClassroom=async ui=>{
   if(write)note.el.oninput();
   const store=button('存下',async()=>{
    const text=note.value;
+   try{
    if(((await records()).at(-1)?.text||'')!==prev)throw Error('其他设备改过内容，请先复制草稿再核对');
    const reply=await api('records/set',{...params,body:text});
    if(reply.text!==text&&!(reply.text===''&&!text.trim()))throw Error('未收到正确回执，草稿已保留');
    if(text===note.value)localStorage.removeItem(key);
    await session(x);
+   }catch(e){
+    if(!offline||!e.network)throw e;
+    offline.add(x,'note',text);localStorage.removeItem(key);sheet.close();
+   }
   });
+  async function mark(kind){
+   try{await commit('hours/record',{...params,time,course,units,teacher,kind,client_id})}
+   catch(e){if(!offline||!e.network)throw e;offline.add(x,kind,undefined,client_id);sheet.close()}
+  }
   const actions=x.tx.length?x.tx.map(t=>confirmAction('撤销「'+t.status+'」',()=>commit('hours/void',{tx:t.id,note:'课达网页撤销'}))):
    [['lesson','上课'],['leave','请假'],['noshow','旷课']].filter(([k])=>date<=today()||k==='leave').map(([kind,title])=>
-    button(title,()=>confirm(student+' '+date+' '+time+' 记'+title+' '+units+' 节？')&&commit('hours/record',{...params,time,course,units,teacher,kind,client_id}),kind==='lesson'?'primary':''));
+    button(title,()=>confirm(student+' '+date+' '+time+' 记'+title+' '+units+' 节？')&&mark(kind),kind==='lesson'?'primary':''));
   function mediaInput(accept,camera=false){
    const input=node('input');
    input.type='file';input.accept=accept;input.hidden=true;input.multiple=!camera;
@@ -465,6 +519,11 @@ window.nativeClassroom=async ui=>{
   modal(student,para(label(date)+' '+time),...optional(box('options',...actions)),note.wrap,message,...optional(store),media,prep?prepSection(forLesson(prep.items,x,x.classmates||[student]),x):para('备课暂时无法读取'));
  }
  if(write)queue=window.uploadQueue({api,query,auth,me,ui,onCount:ui.onCount(()=>queue.show())});
+ if(offline&&!offline.away){
+  const warm=d=>api('today?date='+d).then(data=>offline.remember(data,d)).catch(()=>{});
+  if(view!=='today')warm(today());
+  warm(shift(today(),1));
+ }
  const dates=new Map();
  // 北京跨日时同时更新隐藏页，保留老师主动翻到的历史日期。
  function rollover(){

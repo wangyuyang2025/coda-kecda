@@ -4,9 +4,18 @@
 
 **[部署和手机访问](deploy/README.md) · [老师使用指南](使用指南.md) · [连接 WorkBuddy](连接AI.md) · [复制 AI 提示词](AI提示词.md)**
 
-## 第一次使用
+## 双击开课达
 
-[下载 ZIP](https://github.com/wangyuyang2025/coda-kecda/archive/refs/heads/main.zip)，解压后在项目根目录打开终端。Mac 或 Linux 需要 Python 3.9+ 和 /usr/bin/openssl。Windows 可在 WSL2 的 Ubuntu 里启动服务。只用浏览器的手机、平板、电脑无需安装 Python。
+[下载 ZIP](https://github.com/wangyuyang2025/coda-kecda/archive/refs/heads/main.zip) 并解压。电脑先安装 [Python 3](https://www.python.org/downloads/)（3.9 或更高）。Windows 安装时勾选 Add Python to PATH。
+
+1. Mac 双击 **启动课达.command**，Windows 双击 **启动课达.bat**。程序启动本机服务并打开浏览器。保留启动窗口，关闭窗口后手机只能使用离线功能。以后也用这个入口，重复点击会打开已运行的服务。
+2. 第一次在网页填设备名，点「申请使用」。在启动窗口输入网页显示的六位申请码，回车。页面获批后打开「教务 → ＋ 报名」。旧版的“点这里”脚本只供原用户使用。
+3. 手机和电脑连同一个 Wi-Fi，电脑打开「教务 → 手机连接 → 开启局域网」。按[手机安装说明](手机和离线.md)信任本机证书，扫码申请，再由管理设备批准。
+4. 在手机「教务」选择添加到主屏幕。联网打开一次「今天」，离线时照常点课程，记录保存在本机。连回电脑后点「待核对」，逐条确认才上传。
+
+## 用命令启动
+
+[下载 ZIP](https://github.com/wangyuyang2025/coda-kecda/archive/refs/heads/main.zip)，解压后在项目根目录打开终端。Mac 或 Linux 需要 Python 3.9+ 和 /usr/bin/openssl。Windows 命令行用 py -3 替代 python3。只用浏览器的手机、平板、电脑无需安装 Python。
 
 ```sh
 python3 coda.py
@@ -31,11 +40,11 @@ python3 coda.py approve --code 123456 --role admin
 >
 > 小林今天那节已上，扣一节。先给我看对应课程和余额，确认后再记。
 
-AI 可选。只为手机看课表，在[同一台主机配置 HTTPS](deploy/README.md#让手机访问同一套课达)，给手机批准「只能看」即可。不要在手机上输入电脑的 127.0.0.1。
+AI 可选。只为手机看课表，用[局域网二维码](手机和离线.md)或[自有 HTTPS 域名](deploy/README.md#让手机访问同一套课达)，给手机批准「只能看」即可。不要在手机上输入电脑的 127.0.0.1。
 
 ## 数据与版本
 
 - 这是单工作室、自行托管的网页服务。学生数据留在部署主机，接入外部 AI 后，工具返回的信息会进入所选平台。请先确认你有权分享这些资料。不要把设备权限交给家长。
 - 仓库只提供程序。不会连接作者的服务或自动迁移其他实例。内置网页、独立后端、AI 工具和测试，不含外部备课引擎、微信收件台或托管服务。
-- [旧版 Mac、Windows、安卓与 iPhone 客户端](旧版客户端.md) 仍保留，使用自己的数据和配对方式。根目录的双击启动脚本和 `AI接入/coda_ai.py` 属于旧版。
+- [旧版 Mac、Windows、安卓与 iPhone 客户端](旧版客户端.md) 仍保留，使用自己的数据和配对方式。原先的“点这里”双击脚本和 `AI接入/coda_ai.py` 属于旧版。
 - 许可沿用 [PolyForm Noncommercial 1.0.0](LICENSE)，限非商业使用。第三方代码许可见[旧版说明](旧版客户端.md#许可)。

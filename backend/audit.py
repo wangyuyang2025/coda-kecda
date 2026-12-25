@@ -158,7 +158,7 @@ def acked() -> Dict[str, Dict[str, str]]:
 
 def ack(key: str, reason: str = "") -> Dict[str, Any]:
     """认下一处现在还开着的异常：以后不再报（没登记起点：这个人一直不报；别的：内容变了会再报）。账本不动。"""
-    import fcntl
+    import filelock as fcntl
     conn = ro_connect()
     conn.close()
     today = bj_now().date().isoformat()
@@ -777,7 +777,7 @@ def prune(keep_names: set) -> List[str]:
 # ---------------------------------------------------------------- 主流程
 
 def run_audit(a: argparse.Namespace) -> Dict[str, Any]:
-    import fcntl
+    import filelock as fcntl
     if a.dry and a.no_post:
         raise bad("--dry 和 --no-post 只能给一个")
     if a.if_due and a.date:

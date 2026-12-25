@@ -9,7 +9,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import errno
-import fcntl
+import filelock as fcntl
 import hashlib
 import json
 import os

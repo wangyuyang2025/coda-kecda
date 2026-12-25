@@ -53,6 +53,14 @@ def ensure_cert(tls_dir: Path, ip: Optional[str] = None) -> bool:
     if crt.exists() and key.exists():
         return False
     tls_dir.mkdir(parents=True, exist_ok=True)
+    if not Path(OPENSSL).exists():
+        import sys
+        sys.path.append(str(Path(__file__).resolve().parents[1]/'mac/程序'))
+        import 跨平台
+        public, private = 跨平台.self_signed('Coda Backend')
+        跨平台.write_private(key,private)
+        crt.write_text(public,encoding='ascii')
+        return True
     ip = ip or lan_ip()
     san = "DNS:localhost,IP:127.0.0.1" + (f",IP:{ip}" if ip != "127.0.0.1" else "")
     r = subprocess.run([OPENSSL, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",

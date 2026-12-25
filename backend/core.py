@@ -2220,7 +2220,7 @@ def check_note_date(v: Any) -> str:
     return d
 
 
-def set_slot(conn: sqlite3.Connection, student: Any, date: Any, body: Any) -> Dict[str, Any]:
+def set_slot(conn: sqlite3.Connection, student: Any, date: Any, body: Any, expected=None) -> Dict[str, Any]:
     """今天页那格上课内容：没有 → 建；有 → 改字；空白 → 清掉（行留着）；一样 → 不写。原文照存。"""
     if not isinstance(body, str):
         raise bad("上课内容要是文字")
@@ -2235,6 +2235,8 @@ def set_slot(conn: sqlite3.Connection, student: Any, date: Any, body: Any) -> Di
 
     def go(c):
         r = c.execute("SELECT id, text FROM notes WHERE source_key=?", (key,)).fetchone()
+        if expected is not None and (r["text"] if r else "") != expected:
+            raise conflict("上课内容已变化，请重新核对")
         res = {"student": st, "date": d, "created": False, "cleared": clear, "unchanged": False}
         if r is None:
             if clear:
@@ -2338,7 +2340,7 @@ def _bj_now() -> dt.datetime:
 
 
 def backup(db: Optional[str] = None, dest: Optional[str] = None, keep: Any = 30, if_due: bool = False) -> Dict[str, Any]:
-    import fcntl
+    import filelock as fcntl
     import subprocess
     try:
         k = int(str(keep))
