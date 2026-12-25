@@ -23,13 +23,17 @@
 给电脑保留稳定的局域网地址，将示例 IP 换成实际地址。在这台主机安装 Caddy，使用下方 Caddyfile。保持 Docker 端口只绑定回环。只允许可信局域网访问代理的 443 端口，不在路由器上做端口转发。
 
 ```caddyfile
+{
+    skip_install_trust
+    default_sni 192.168.1.50
+}
 https://192.168.1.50 {
     tls internal
     reverse_proxy 127.0.0.1:18779
 }
 ```
 
-以 `caddy run --config Caddyfile` 运行，长期使用请配置为系统服务。把同一 Caddy 实例数据目录 pki/authorities/local/root.crt 安全传给自己的手机，核对指纹后安装并信任。iPhone 还要在「设置 → 通用 → 关于本机 → 证书信任设置」启用完全信任。妥善保护本地 CA 私钥，切勿传输私钥。也可使用自己有可信证书的域名并将局域网 DNS 指向电脑。不要跳过浏览器证书警告。
+以 `caddy run --config Caddyfile` 运行，长期使用请配置为系统服务。default_sni 和站点 IP 都要换成实际地址。把同一 Caddy 实例数据目录 pki/authorities/local/root.crt 安全传给需要访问的电脑和手机，核对指纹后安装并信任。iPhone 还要在「设置 → 通用 → 关于本机 → 证书信任设置」启用完全信任。妥善保护本地 CA 私钥，切勿传输私钥。也可使用自己有可信证书的域名并将局域网 DNS 指向电脑。不要跳过浏览器证书警告。
 
 ### 租用服务器
 
