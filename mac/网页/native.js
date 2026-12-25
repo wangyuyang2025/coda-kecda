@@ -341,7 +341,7 @@ window.nativeClassroom=async ui=>{
     confirmAction('从名单删除',()=>commit('students/remove',{name}))));
  }
  function requestDetail(r){
-  modal(r.name,para('申请码 '+r.code),...['view','full','admin','deny'].map(decision=>button(roleText[decision]||'不让用',()=>confirm('确认授权决定？')&&commit('pair/decide',{rid:r.rid,decision}))));
+  modal(r.name,para('申请码 '+r.code),...['view','full','admin','deny'].filter(role=>role!=='admin'||!r.name.startsWith('AI · ')).map(decision=>button(roleText[decision]||'不让用',()=>confirm('确认授权决定？')&&commit('pair/decide',{rid:r.rid,decision}))));
  }
  async function devices(){
   const all=await api('pair/devices');
@@ -357,6 +357,52 @@ window.nativeClassroom=async ui=>{
   info.append(node('summary','','第一次连接'),para('用隔空投送或数据线把证书传给手机，核对指纹后安装并信任。只信任自己的电脑。'),cert,para('SHA-256 '+data.fingerprint));
   modal('手机连接',info,box('local-qr',image),para(data.url),button('关闭局域网',()=>localPhone(false)));
  }
+ // 老师要把当前课达连给自己的 AI。先复制不含密钥的说明，再核对六位码。平台专用参数折叠展示。
+ function connectAI(){
+  const origin=location.origin;
+  const local=location.hostname==='127.0.0.1'||location.hostname==='localhost';
+  const lan=/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(location.hostname)||location.hostname.endsWith('.local');
+  const name='助手-'+crypto.randomUUID().slice(0,6);
+  const script='https://raw.githubusercontent.com/wangyuyang2025/coda-kecda/4c954849227e171d447936f264444dba388e9c95/connect.py';
+  const args=['run','--script',script,origin,name];
+  const config=JSON.stringify({mcpServers:{coda:{type:'stdio',command:'uv',args:[...args,'--mcp']}}});
+  const openapi=origin+'/openapi.json';
+  const reach=local?'仅限运行课达服务的电脑。':lan?'AI 需在同一局域网，并信任本机证书。':'AI 需要能访问这个网址。';
+  const prompt=[
+   '请帮我把已有的课达 '+origin+' 保存成长期连接。'+reach+'不要新建账本或重新部署。',
+   '先检查是否已有指向这个地址的课达工具。如有，只调用 coda_status 验证。不要覆盖其他连接。',
+   '如果支持本地 MCP，请使用下方 stdio 配置（需要 uv）。只调用 coda_status，把返回的设备名和六位申请码告诉我。我在课达教务批准后，再查一次 coda_status。只有返回设备编号和权限才算连好。',
+   config,
+   '如果只支持 OpenAPI，可在平台的工具设置中导入 '+openapi+'，由我在密钥栏配置 Bearer。不要在聊天中索取密码、密钥、Cookie 或账本。若只支持远程 MCP 或不能调用工具，请说明限制，不要假装已连接。',
+   '使用北京时间。首次只验连接，不读学生资料。以后查询只取必要信息，约课、扣课、缴费或修改文字前先让我确认，写后回读，超时先查记录，不重复提交。'
+  ].join('\n');
+  const hint=node('p','ai-feedback','');hint.setAttribute('role','status');
+  const fallback=node('textarea');fallback.rows=5;fallback.readOnly=true;fallback.hidden=true;
+  fallback.setAttribute('aria-label','手动复制连接信息');
+  function copy(label,content,done,cls=''){
+   return button(label,async()=>{
+    fallback.hidden=true;
+    try{
+     await navigator.clipboard.writeText(content);
+     hint.textContent=done;
+    }catch{
+     fallback.value=content;fallback.hidden=false;fallback.focus();fallback.select();
+     hint.textContent='浏览器未允许复制，请手动复制选中的文字。';
+    }
+   },cls);
+  }
+  const more=node('details','ai-more');
+  more.append(node('summary','','MCP 和 API 设置'),
+   para('本地 MCP · 需安装 uv。添加后让 AI 调用 coda_status。'),
+   copy('复制 MCP 配置',config,'已复制，粘贴到 AI 的本地 MCP 设置。'),
+   para('OpenAPI · 仅在平台的密钥栏填写 Bearer 密钥。'),
+   copy('复制 OpenAPI 地址',openapi,'已复制，粘贴到平台的 OpenAPI 导入栏。'),
+   copy('复制获取密钥的命令',['uv',...args,'--copy'].join(' '),'在可信电脑的终端运行。批准后，密钥将复制到剪贴板，请勿粘贴到聊天。'));
+  modal('连接 AI',box('ai-target',node('strong','',origin),para(reach)),
+   para('把连接说明发给你的 AI。收到六位申请码后，回到「教务」核对并批准。'),
+   copy('复制连接说明',prompt,'已复制，去 AI 对话里粘贴发送。','primary'),
+   hint,fallback,more,para('说明不含密钥和学生资料。授权后 AI 可查课务。'));
+ }
  async function office(s){
   const [students,pending]=await Promise.all([read('students'),admin?api('pair/requests'):[]]);
   if(s!==serial)return;
@@ -370,7 +416,7 @@ window.nativeClassroom=async ui=>{
    if(!search.value)group('设备',[row('这台设备',()=>modal(me.name,para('编号 '+me.no+' · '+roleText[me.role]),para(location.host),
     button('测试连接',async()=>{const current=await api('status');modal('连接正常',para(current.version))}),
     confirmAction('清除本机授权',async()=>{if(cookieMode)await api('web/logout',{});offline?.reset();localStorage.removeItem(codeKey);location.reload()})),roleText[me.role]),
-    ...admin&&status.localDesktop?[row('手机连接',()=>localPhone())]:[],...ui.installation(),...admin?[row('已连的设备',devices)]:[],...write?[row('上传队列',()=>queue.show())]:[]]);
+    ...admin?[row('连接 AI',connectAI)]:[],...admin&&status.localDesktop?[row('手机连接',()=>localPhone())]:[],...ui.installation(),...admin?[row('已连的设备',devices)]:[],...write?[row('上传队列',()=>queue.show())]:[]]);
   });
  }
  function forLesson(items,x,names){

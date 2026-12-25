@@ -1,5 +1,5 @@
 // 老师断网后重开课达。优先展示上次可用的界面。只缓存静态界面，账本由各设备单独保存。
-const version='coda-shell-v1';
+const version='coda-shell-v2';
 const shell=['/','/week','/hours','/admin','/classroom.js','/native.js','/queue.js','/offline.js','/icon.svg','/icon.png','/app.webmanifest'];
 self.addEventListener('install',e=>e.waitUntil((async()=>{
  const c=await caches.open(version);
