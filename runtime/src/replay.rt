@@ -1,0 +1,192 @@
+#![dialect(Rust)]
+
+// Internal regression transport. One student per line. Integers stand for opaque
+// row ids. Dates / sort_ts / seq are ordered by the storage adapter.
+struct Row {
+    id: i64,
+    kind: i64,
+    delta: i64,
+    units: i64,
+    target: i64,
+}
+
+fn recharge(r: &Row) -> bool { r.kind == 1 || r.kind == 2 }
+
+struct State {
+    start: i64, periods: i64, base: i64, used: i64, leave: i64, into: i64,
+    pending: i64, remaining: i64, cleared: i64, count: usize,
+    before: String, expired: String, leaves: String,
+}
+
+fn replay(rows: &[Row]) -> State {
+    let mut voids = std::collections::BTreeSet::new();
+    for r in rows {
+        if r.kind == 7 { voids.insert(r.target); }
+    }
+    let mut effective = Vec::new();
+    for r in rows {
+        if r.kind != 7 && !voids.contains(&r.id) { effective.push(r); }
+    }
+    let mut first = 0;
+    while first < effective.len() && !recharge(effective[first]) { first += 1; }
+
+    let mut remaining: i64 = 0;
+    let mut pending: i64 = 0;
+    let mut base = 0;
+    let mut used = 0;
+    let mut leave = 0;
+    let mut into = 0;
+    let mut periods = 0;
+    let mut cleared = 0;
+    let mut start = 0;
+    let mut before = String::new();
+    let mut expired = String::new();
+    let mut leaves = String::new();
+    let count = effective.len();
+    let limit = if first == count { 0 } else { count };
+    for i in 0..limit {
+        let r = effective[if i == 0 { first } else if i <= first { i - 1 } else { i }];
+        if i > 0 && i <= first {
+            let u = if r.kind == 6 { r.delta.abs() } else { r.units };
+            before.push_str(&format!(" {}:{}", r.id, u));
+        }
+        if recharge(r) {
+            if pending > 0 {
+                expired.push_str(&format!(" {}:{}", r.id, pending));
+                cleared += pending;
+            }
+            start = r.id;
+            periods += 1;
+            pending = 0;
+            remaining += r.delta;
+            base = remaining;
+            used = 0;
+            leave = 0;
+            into = 0;
+            leaves.clear();
+        } else if r.kind == 6 {
+            remaining += r.delta;
+            base += r.delta;
+        } else if r.kind == 4 {
+            let n = super::rules::reserve(remaining, r.units);
+            remaining -= n;
+            pending += n;
+            leave += r.units;
+            into += n;
+            leaves.push_str(&format!(" {}:{}:{}:{}", r.id, r.units, n, r.units-n));
+        } else {
+            used += r.units;
+            let n = super::rules::reserve(remaining, r.units);
+            let p = super::rules::reserve(pending, r.units - n);
+            pending -= p;
+            remaining -= r.units - p;
+        }
+    }
+    State { start, periods, base, used, leave, into, pending, remaining, cleared,
+        count, before, expired, leaves }
+}
+
+fn summary(s: State) -> String {
+    if s.periods == 0 { return format!("none {}",s.count); }
+    format!("{} {} {} {} {} {} {} {} {} {} {}|{}|{}|{}", s.count, s.periods, s.start,
+        s.base, s.used, s.leave, s.into, s.leave-s.into, s.pending, s.remaining,
+        s.cleared, s.before, s.expired, s.leaves)
+}
+
+// Shared by the schedule service and the synthetic ledger checks.
+pub fn trial_conflict(intervals: &str) -> Option<bool> {
+    let mut words = intervals.split_whitespace();
+    // same-day intervals, dual teachers represented by a split and two codes
+    let a = words.next()?.parse::<u32>().ok()?;
+    let b = words.next()?.parse::<u32>().ok()?;
+    let t = words.next()?.parse::<u32>().ok()?;
+    let c = words.next()?.parse::<u32>().ok()?;
+    let d = words.next()?.parse::<u32>().ok()?;
+    let split = words.next()?.parse::<u32>().ok()?;
+    let left = words.next()?.parse::<u32>().ok()?;
+    let right = words.next()?.parse::<u32>().ok()?;
+    if a >= b || c >= d || b > 1440 || d > 1440 || split < c || split > d
+        || t == 0 || t > 7 || left > 7 || right > 7 || words.next().is_some() { return None; }
+    let hit = super::rules::overlaps(a,b,c,d) && ((a < split && super::rules::blocks(t,left))
+        || (b > split && super::rules::blocks(t,right)));
+    Some(hit)
+}
+
+pub fn dispatch(data: &str) -> Option<String> {
+    let mut words = data.split_whitespace();
+    let cmd = words.next()?;
+    if cmd == "trial" {
+        let hit = trial_conflict(data.trim_start().strip_prefix("trial")?)?;
+        return Some(String::from(if hit { "conflict" } else { "ok" }));
+    }
+    if cmd != "ledger" { return None; }
+    Some(summary(replay(&parse_rows(words)?)))
+}
+
+fn parse_rows(mut words: std::str::SplitWhitespace<'_>) -> Option<Vec<Row>> {
+    let mut rows = Vec::new();
+    while let Some(v) = words.next() {
+        let id = v.parse::<i64>().ok()?;
+        let kind = words.next()?.parse::<i64>().ok()?;
+        let delta = words.next()?.parse::<i64>().ok()?;
+        let mut units = words.next()?.parse::<i64>().ok()?;
+        let target = words.next()?.parse::<i64>().ok()?;
+        if id <= 0 || kind < 1 || kind > 7 || delta < -2147483648 || delta > 2147483647
+            || units < 0 || units > 2147483647 || rows.len() >= 1000000 { return None; }
+        if units == 0 { units = if delta == 0 { 1 } else { delta.abs() }; }
+        rows.push(Row { id, kind, delta, units, target });
+    }
+    Some(rows)
+}
+
+#[unconfined]
+pub fn run() {
+    for line in std::io::stdin().lines() {
+        match line {
+            Ok(s) => match dispatch(&s) {
+                Some(answer) => println!("{}",answer),
+                None => println!("invalid"),
+            },
+            Err(_) => break,
+        }
+    }
+}
+
+// One snapshot per request. SQLite's json_quote escapes control characters in
+// names, dates and pause markers. The separators never occur in a JSON string.
+// The storage adapter only numbers rows and orders them. Replay stays here.
+pub const SNAPSHOT: &str = "WITH history AS (SELECT l.student,l.seq,l.date,l.sort_ts,CASE l.kind WHEN 'opening' THEN 1 WHEN 'payment' THEN 2 WHEN 'lesson' THEN 3 WHEN 'leave' THEN 4 WHEN 'noshow' THEN 5 WHEN 'adjust' THEN 6 WHEN 'void' THEN 7 ELSE 0 END AS k,l.delta,coalesce(l.units,0) AS u,coalesce(v.seq,0) AS target FROM ledger l LEFT JOIN ledger v ON v.id=l.target ORDER BY l.date,l.sort_ts,l.seq), by_student AS (SELECT student,group_concat(seq||' '||k||' '||delta||' '||u||' '||target,' ' ORDER BY date,sort_ts,seq) AS rows_text,group_concat(seq||':'||json_quote(date),char(29)) AS dates FROM history GROUP BY student) SELECT group_concat(json_quote(s.name)||char(31)||json_quote(s.paused_since)||char(31)||coalesce(b.rows_text,'')||char(31)||coalesce(b.dates,''),char(30) ORDER BY s.name) FROM students s LEFT JOIN by_student b ON b.student=s.name WHERE (?='' OR s.name=?)";
+
+pub fn balances(snapshot: &str, one: bool) -> Option<String> {
+    let mut out = String::new();
+    if !one { out.push('['); }
+    if !snapshot.is_empty() {
+        for (i,line) in snapshot.split('\x1e').enumerate() {
+            if i > 0 {
+                if one { return None; }
+                out.push(',');
+            }
+            let mut fields = line.split('\x1f');
+            let name = fields.next()?;
+            let paused = fields.next()?;
+            let rows = parse_rows(fields.next()?.split_whitespace())?;
+            let dates = fields.next()?;
+            if fields.next().is_some() { return None; }
+            let s = replay(&rows);
+            out.push_str(&format!("{{\"student\":{},\"paused\":{},",name,paused));
+            if s.periods == 0 {
+                out.push_str("\"has_start\":false,\"period_start\":null,\"base\":null,\"used\":0,\"leave_units\":0,\"unleft\":0,\"pending\":0,\"remaining\":null,\"total\":null,\"cleared_total\":0,\"status\":\"没登记起点\"}");
+            } else {
+                let mut start = None;
+                for entry in dates.split('\x1d') {
+                    let (id,date) = entry.split_once(':')?;
+                    if id.parse::<i64>().ok()? == s.start { start = Some(date); break; }
+                }
+                out.push_str(&format!("\"has_start\":true,\"period_start\":{},\"base\":{},\"used\":{},\"leave_units\":{},\"unleft\":{},\"pending\":{},\"remaining\":{},\"total\":{},\"cleared_total\":{}}}",
+                    start?,s.base,s.used,s.leave,s.leave-s.into,s.pending,s.remaining,s.remaining+s.pending,s.cleared));
+            }
+        }
+    } else if one { return None; }
+    if !one { out.push(']'); }
+    Some(out)
+}

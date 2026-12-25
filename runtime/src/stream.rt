@@ -1,0 +1,95 @@
+#![dialect(Rust)]
+use super::{dispatch, error, scalar};
+use std::io::{self,Read,Write};
+use std::net::TcpStream;
+
+pub fn header<'a>(head:&'a str, name:&str) -> &'a str {
+    for line in head.lines().skip(1) {
+        if let Some((k,v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case(name) { return v.trim(); }
+        }
+    }
+    ""
+}
+
+fn chunk(data:&[u8])->Option<()> {
+    if data.is_empty() { return Some(()); }
+    let mut output=io::stdout();
+    writeln!(output,"@chunk\t{}",data.len()).ok()?;
+    output.write_all(data).ok()?;
+    output.flush().ok()?;
+    let mut reply=String::new();
+    io::stdin().read_line(&mut reply).ok()?;
+    if reply=="+\n" {Some(())} else {None}
+}
+
+pub fn upload(socket:&mut TcpStream, head:&str, prefix:&[u8], size:usize)->Option<(u32,String)> {
+    if size>2147483648 {return Some(error(413,"上传超出限制"));}
+    if prefix.len()>size {return Some(error(400,"上传长度不符"));}
+    let auth=header(head,"authorization");
+    let key=auth.split_once(' ').map(|x| x.1.trim()).unwrap_or("");
+    let role=scalar("SELECT role FROM phones WHERE key_hash=sha256(?) AND revoked_at IS NULL",&[key])?;
+    if role.is_empty() {return Some(error(401,"请先配对"));}
+    if !matches!(role.as_str(),"admin"|"full"|"desktop") {return Some(error(403,"没有写权限"));}
+    let file=scalar("@begin",&[])?;
+    chunk(prefix)?;
+    let mut left=size-prefix.len();
+    let mut buf=[0u8;65536];
+    while left>0 {
+        let n=left.min(buf.len());
+        if socket.read_exact(&mut buf[..n]).is_err() { return Some(error(400,"上传中断")); }
+        chunk(&buf[..n])?;
+        left-=n;
+    }
+    scalar("@finish",&[])?;
+    let mut fields=String::from("{}");
+    for k in ["x-filename","x-perf","x-capture-id","x-capture-metadata","x-sha256"] {
+        let value=header(head,k);
+        if !value.is_empty() {
+            fields=scalar("SELECT json_set(?, '$.'||?, ?)",&[&fields,k,value])?;
+        }
+    }
+    let data=scalar("SELECT json_object('upload',?,'headers',json(?))",&[&file,&fields])?;
+    dispatch(head,&data,&mut [None,None])
+}
+
+fn bounds(range:&str, size:usize)->Option<(usize,usize)> {
+    if range.is_empty() {return Some((0,size));}
+    let (a,b)=range.strip_prefix("bytes=")?.split_once('-')?;
+    if a.is_empty() {
+        let n=b.parse::<usize>().ok()?;
+        if n==0 || size==0 {return None;}
+        return Some((size.saturating_sub(n),size));
+    }
+    let start=a.parse::<usize>().ok()?;
+    let end=if b.is_empty() {size} else {b.parse::<usize>().ok()?.saturating_add(1).min(size)};
+    if start>=end {None} else {Some((start,end))}
+}
+
+pub fn send(socket:&mut TcpStream, tag:&str, range:&str)->io::Result<()> {
+    let (cmd,rest)=tag.split_once(':').unwrap_or(("",""));
+    let (mime,arg)=rest.split_once(':').unwrap_or(("",""));
+    let length=if !mime.is_empty() && mime.bytes().all(|x| x>=32 && x<=126) && matches!(cmd,"@file"|"@bytes") {
+        scalar(cmd,&[arg]).and_then(|s| s.parse::<usize>().ok())
+    } else {None};
+    let size=match length {
+        Some(n)=>n,
+        None=>return write!(socket,"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+    };
+    let (mut pos,end)=match bounds(range,size) {
+        Some(v)=>v,
+        None=>return write!(socket,"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",size),
+    };
+    if range.is_empty(){write!(socket,"HTTP/1.1 200 OK\r\n")?;}
+    else {write!(socket,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\n",pos,end-1,size)?;}
+    write!(socket,"Content-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",mime,end-pos)?;
+    let mut buf=[0u8;65536];
+    while pos<end {
+        let count=(end-pos).min(buf.len());
+        if scalar("@read",&[&pos.to_string(),&count.to_string()]).is_none(){break;}
+        io::stdin().read_exact(&mut buf[..count])?;
+        socket.write_all(&buf[..count])?;
+        pos+=count;
+    }
+    Ok(())
+}

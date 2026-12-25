@@ -1,0 +1,114 @@
+#![dialect(Rust)]
+use super::{Reply,ok,run,scalar,error};
+fn bad()->Reply {Some(error(400,"配对参数不正确"))}
+fn expire()->Option<()> {
+    run("INSERT INTO pair_events(at,kind,rid) SELECT unixepoch('subsec'),'expired',rid FROM pair_requests WHERE state='pending' AND expires_at<unixepoch('subsec')")?;
+    run("UPDATE pair_requests SET state='expired' WHERE state='pending' AND expires_at<unixepoch('subsec')")?;
+    Some(())
+}
+pub fn handles(path:&str)->bool {
+    matches!(path,"/v1/pair"|"/v1/pair/request"|"/v1/pair/decide"|"/v1/pair/code"|"/v1/pair/revoke") || path.starts_with("/v1/pair/request/")
+}
+fn valid(body:&str,keys:&str)->Option<bool>{
+    Some(scalar("SELECT json_type(?1)='object' AND count(*)=count(DISTINCT key) AND count(*) FILTER(WHERE instr(' '||?2||' ',' '||key||' ')=0)=0 FROM json_each(?1)",&[body,keys])?=="1")
+}
+fn issue(name:&str,role:&str,rid:&str)->Reply {
+    let token=run("SELECT token(32)")?;
+    let no=scalar("INSERT INTO phones(name,key_hash,paired_at,last_seen,role) VALUES(?,sha256(?),unixepoch('subsec'),unixepoch('subsec'),?) RETURNING no",&[name,&token,role])?;
+    if rid.is_empty(){
+        scalar("INSERT INTO pair_events(at,kind,phone_no,decision) VALUES(unixepoch('subsec'),'redeem',?,?)",&[&no,role])?;
+        return Some((200,scalar("SELECT json_object('ok',json('true'),'no',cast(? as int),'name',?,'key',?,'role',?)",&[&no,name,&token,role])?));
+    }
+    scalar("UPDATE pair_requests SET state='taken', phone_no=? WHERE rid=?",&[&no,rid])?;
+    scalar("INSERT INTO pair_events(at,kind,rid,phone_no,decision) VALUES(unixepoch('subsec'),'taken',?,?,?)",&[rid,&no,role])?;
+    ok(scalar("SELECT json_object('status','approved','no',cast(? as int),'key',?,'role',?)",&[&no,&token,role])?)
+}
+fn apply(method:&str,path:&str,body:&str,key:&str,secret:&str)->Reply {
+    if let Some(rid)=path.strip_prefix("/v1/pair/request/") {
+        if method!="GET" || rid.is_empty() || rid.len()>64 || !rid.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-'||c==b'_') {return Some(error(404,"申请不存在"));}
+        expire()?;
+        let role=scalar("SELECT state FROM pair_requests WHERE rid=? AND secure_equal(secret_hash,sha256(?))",&[rid,secret])?;
+        if matches!(role.as_str(),"view"|"admin"|"full") {
+            let name=scalar("SELECT name FROM pair_requests WHERE rid=?",&[rid])?;
+            return issue(&name,&role,rid);
+        }
+        return ok(String::from(match role.as_str(){
+            "pending"=>r#"{"status":"waiting"}"#,
+            "deny"=>r#"{"status":"denied"}"#,
+            "taken"=>r#"{"status":"taken","msg":"已经取走"}"#,
+            _=>r#"{"status":"expired"}"#,
+        }));
+    }
+    if method!="POST"{return Some(error(405,"方法不对"));}
+    if scalar("SELECT json_valid(?)",&[body])? !="1" {return bad();}
+    if path=="/v1/pair/request" || path=="/v1/pair" {
+        if !valid(body,if path=="/v1/pair" {"name code"}else{"name"})? {return bad();}
+        let name=scalar("SELECT trim(json_extract(?1,'$.name')) WHERE json_type(?1,'$.name')='text' AND instr(json_extract(?1,'$.name'),char(0))=0",&[body])?;
+        let name=name.trim();
+        if name.is_empty() || name.starts_with("桌面·") || name.chars().count()>40 {return bad();}
+        if path=="/v1/pair/request" {
+            expire()?;
+            if run("SELECT count(*)>=5 FROM pair_requests WHERE state='pending'")?=="1"{return Some(error(400,"等待审批的设备过多"));}
+            let secret=run("SELECT token(18)")?;
+            let rid=scalar("INSERT INTO pair_requests(rid,secret_hash,code6,name,created_at,expires_at,state) VALUES(token(18),sha256(?),six_digits(),?,unixepoch('subsec'),unixepoch('subsec')+600,'pending') RETURNING rid",&[&secret,name])?;
+            scalar("INSERT INTO pair_events(at,kind,rid) VALUES(unixepoch('subsec'),'request',?)",&[&rid])?;
+            return ok(scalar("SELECT json_object('rid',rid,'secret',?,'code',code6,'expires_at',expires_at) FROM pair_requests WHERE rid=?",&[&secret,&rid])?);
+        }
+        run("UPDATE pair_codes SET state='expired' WHERE state='open' AND expires_at<unixepoch('subsec')")?;
+        // In 3.6 role was only added at first issue. Earlier codes grant full.
+        let with_role=run("SELECT count(*) FROM pragma_table_info('pair_codes') WHERE name='role'")?=="1";
+        let role=scalar(if with_role {
+            "SELECT CASE WHEN secure_equal(code,trim(coalesce(cast(json_extract(?,'$.code') AS TEXT),''))) THEN coalesce(role,'full') ELSE '' END FROM pair_codes WHERE state='open' ORDER BY id DESC LIMIT 1"
+        } else {
+            "SELECT CASE WHEN secure_equal(code,trim(coalesce(cast(json_extract(?,'$.code') AS TEXT),''))) THEN 'full' ELSE '' END FROM pair_codes WHERE state='open' ORDER BY id DESC LIMIT 1"
+        },&[body])?;
+        if !matches!(role.as_str(),"admin"|"full"){
+            run("UPDATE pair_codes SET fails=fails+1,state=iif(fails>=4,'void','open') WHERE state='open'")?;
+            return Some(error(403,"配对码无效或已过期"));
+        }
+        run("UPDATE pair_codes SET state='used' WHERE state='open'")?;
+        return issue(name,&role,"");
+    }
+    let source=scalar("SELECT (CASE role WHEN 'desktop' THEN 'desktop:' ELSE 'phone:' END)||no FROM phones WHERE key_hash=sha256(?) AND role IN ('admin','desktop') AND revoked_at IS NULL",&[key])?;
+    if source.is_empty() {return Some(error(403,"这台设备不能管理设备"));}
+    if path=="/v1/pair/code" {
+        if !source.starts_with("desktop:"){return Some(error(403,"仅限本机桌面"));}
+        if !valid(body,"")? {return bad();}
+        if run("SELECT count(*) FROM pragma_table_info('pair_codes') WHERE name='role'")?=="0" {
+            run("ALTER TABLE pair_codes ADD COLUMN role TEXT")?;
+        }
+        run("UPDATE pair_codes SET state='void' WHERE state='open'")?;
+        let code=run("INSERT INTO pair_codes(code,created_at,expires_at,role) VALUES(six_digits(),unixepoch('subsec'),unixepoch('subsec')+300,'full') RETURNING code")?;
+        return ok(scalar("SELECT json_patch(pair_image(?),json_object('code',code,'expires_at',expires_at,'ttl_seconds',300)) FROM pair_codes WHERE state='open'",&[&code])?);
+    }
+    if path=="/v1/pair/revoke" {
+        if !valid(body,"no")? {return bad();}
+        let no=scalar("SELECT json_extract(?1,'$.no') WHERE json_type(?1,'$.no') IN ('text','integer')",&[body])?;
+        if no.is_empty() || !no.bytes().all(|c| c.is_ascii_digit()) {return bad();}
+        let role=scalar("SELECT role FROM phones WHERE no=?",&[&no])?;
+        if role=="desktop" || role.is_empty() {return bad();}
+        if !scalar("UPDATE phones SET revoked_at=unixepoch('subsec') WHERE no=? AND revoked_at IS NULL RETURNING no",&[&no])?.is_empty(){
+            scalar("INSERT INTO pair_events(at,kind,phone_no,source) VALUES(unixepoch('subsec'),'revoke',?,?)",&[&no,&source])?;
+        }
+        return ok(scalar("SELECT json_object('no',no,'name',name,'revoked',json('true')) FROM phones WHERE no=?",&[&no])?);
+    }
+    if !valid(body,"rid decision")? {return bad();}
+    let rid=scalar("SELECT json_extract(?,'$.rid')",&[body])?;
+    let decision=scalar("SELECT json_extract(?,'$.decision')",&[body])?;
+    let role=match decision.as_str() {
+        "full"|"能记账"=>"full", "admin"|"管理"=>"admin","view"|"只能看"=>"view","deny"=>"deny",_=>return bad(),
+    };
+    expire()?;
+    if scalar("UPDATE pair_requests SET state=?,decided_at=unixepoch('subsec') WHERE rid=? AND state='pending' RETURNING rid",&[role,&rid])?.is_empty(){return Some(error(400,"申请已过期或已处理"));}
+    scalar("INSERT INTO pair_events(at,kind,rid,decision,source) VALUES(unixepoch('subsec'),'decide',?,?,?)",&[&rid,role,&source])?;
+    ok(format!("{{\"ok\":true,\"decision\":\"{}\"}}",role))
+}
+pub fn route(method:&str,path:&str,body:&str,key:&str,secret:&str)->Reply {
+    if !matches!(path,"/v1/pair/request"|"/v1/pair") && !path.starts_with("/v1/pair/request/") && key.is_empty(){return Some(error(401,"请先配对"));}
+    run("BEGIN IMMEDIATE")?;
+    let reply=apply(method,path,body,key,secret);
+    // Failed redemptions must persist their attempt counter.
+    if reply.is_some() && run("COMMIT").is_some(){return reply;}
+    run("ROLLBACK")?;
+    None
+}

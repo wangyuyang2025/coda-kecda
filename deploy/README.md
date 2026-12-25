@@ -1,102 +1,92 @@
-# 网页部署、维护与恢复
+# 部署同一套课达
 
-[首页](../README.md) · [日常使用](../使用指南.md) · [连接 AI](../连接AI.md)
+从仓库根目录运行命令。需要 Docker Compose v2、BuildKit 和 Linux AMD64 容器。Apple 芯片使用 Docker Desktop 的 AMD64 模拟。构建阶段会下载按摘要固定的 Rattle 源码、第三方预编译编译器和 Bazel，并从源码检查标准库和课务程序。建议为构建准备至少 10 GB 可用内存和充足磁盘空间。首次编译可能需要很久，升级时保留 Docker 构建缓存。
 
-```text
-电脑浏览器 ─┐
-手机浏览器 ─┼─ 自有 HTTPS 地址 → 课达网页服务 → 同机课达后端 → 同一份账本和附件
-AI 连接器 ──┘
-```
+## 本机
 
-## 本机运行
+默认只发布到 127.0.0.1 的 18779 端口。前端、API 和 MCP 使用相同的地址。启动和首次批准见[首页](../README.md)。`docker compose ps` 查看健康状态，`docker compose logs --tail 30 coda` 查看启动错误。关闭网页不会停服，用 `docker compose stop` 停止，`docker compose start` 重新启动。重新启动会清空尚未确认的 AI 申请。
 
-Mac 或 Linux，Python 3.9 以上，需 sqlite3、ssl、时区数据库和支持 req -addext 的 /usr/bin/openssl。Ubuntu 可安装 python3、openssl、tzdata、ca-certificates。Windows 使用启动课达.bat，或用 py -3 替代 python3。请使用专门的普通系统用户。网页服务只用 Python 标准库。
+## 选择入口
 
-在包含 coda.py 的目录按[命令启动](../README.md#用命令启动)启动、审批。页面等待约 3 秒后自动进入。第一台建议用本机 Chrome 或 Edge 普通窗口。不要在公共电脑保存授权。Ctrl+C 停止。下次用同一账号运行 `python3 coda.py`。第一次初始化会拒绝覆盖非空目录。若事先创建了空文件夹，可手动运行 `python3 coda.py init`。
+在仓库根目录新建 .env，填写对浏览器可见的唯一站点地址。不要加路径或末尾的斜线。每次修改后运行 `docker compose up -d --wait`。改变地址会改变浏览器的授权和离线存储空间，先在原地址上传待核对项，保留原管理设备。如尚未授权，直接在最终地址申请。
 
-- 默认数据路径是 `~/.coda-web`。要改位置，在启动、批准和备份的**每个终端**先执行 `export CODA_HOME="$HOME/StudioData"`。使用同一绝对路径，放在代码目录和云同步目录之外。不要让两个进程同时管理同一实例。
-- 端口冲突时用 `python3 coda.py --port 19179`，浏览器地址也换成相同端口。127.0.0.1 只供本机使用。避免在同一浏览器配置下给不同账本使用相同主机名，Cookie 不按端口隔离。
-- 没有管理设备时用 `python3 coda.py requests` 核对申请。按首页命令审批，角色可选 admin、full、view、deny。仅在受信任的主机终端操作。后续设备在网页「教务」审批。
+已有管理员但切换域名后没有设备能登录时，站点所有者可在新地址申请，再从服务器终端执行 `docker compose exec coda python deploy/service.py recover-admin`。核实是自己发起的申请后键入 RECOVER，再输入该页面的六位码。旧设备授权仍然有效，请检查已连设备并撤销不再使用的授权。
 
-## 让手机访问同一套课达
+| 场景 | .env 示例 | 访问方法 |
+| --- | --- | --- |
+| 仅电脑 | 无需 .env | http://127.0.0.1:18779 |
+| 局域网 | CODA_ORIGIN=https://192.168.1.50 | 同一 Wi-Fi 下访问该 HTTPS 地址 |
+| 租用服务器或已有反代 | CODA_ORIGIN=https://class.example.org | 使用自己的域名 |
 
-同一 Wi-Fi 优先使用[局域网二维码和离线安装](../手机和离线.md)。下文适用于有域名和服务器、需要在工作室以外联网访问的用户。
+### 局域网
 
-需要一台持续在线的主机、自己的域名和 HTTPS 入口。已有实例请停掉本机启动命令，保持系统用户和数据目录不变。将下方域名替换成自己的。服务始终只监听本机，勿直接对公网开放内部端口。
-
-```sh
-python3 coda.py --origin https://lessons.example.org
-```
-
-同机部署时，域名解析到服务器，使用 Caddy 的站点配置如下。确保服务器可接收 80 和 443 端口的访问。重载站点配置后，浏览器应能通过受信任的 HTTPS 打开申请页。
+给电脑保留稳定的局域网地址，将示例 IP 换成实际地址。在这台主机安装 Caddy，使用下方 Caddyfile。保持 Docker 端口只绑定回环。只允许可信局域网访问代理的 443 端口，不在路由器上做端口转发。
 
 ```caddyfile
-lessons.example.org {
+https://192.168.1.50 {
+    tls internal
     reverse_proxy 127.0.0.1:18779
 }
 ```
 
-课达放在家里、已有公网服务器时，可在家中主机使用 frpc，把课达 127.0.0.1:18779 转发到公网服务器仅本机可访问的端口，再由该服务器的 Caddy 反代。以下示例使用独立的 frp 实例。配置文件仅给服务用户读写。通过服务管理器注入同一份随机 FRP_TOKEN，使用有效证书校验隧道服务端，防火墙限制控制端口来源。
+以 `caddy run --config Caddyfile` 运行，长期使用请配置为系统服务。把同一 Caddy 实例数据目录 pki/authorities/local/root.crt 安全传给自己的手机，核对指纹后安装并信任。iPhone 还要在「设置 → 通用 → 关于本机 → 证书信任设置」启用完全信任。妥善保护本地 CA 私钥，切勿传输私钥。也可使用自己有可信证书的域名并将局域网 DNS 指向电脑。不要跳过浏览器证书警告。
 
-```toml
-# 公网服务器 frps.toml
-bindPort = 7000
-proxyBindAddr = "127.0.0.1"
-auth.method = "token"
-auth.token = "{{ .Envs.FRP_TOKEN }}"
-transport.tls.force = true
-transport.tls.certFile = "/etc/frp/server.crt"
-transport.tls.keyFile = "/etc/frp/server.key"
+### 租用服务器
+
+选 Linux x86-64 主机，域名解析到该机。上传代码和 .env，运行首页的启动命令。小内存主机可以在有足够内存的电脑上执行 `docker build --platform linux/amd64 -t coda-local:1 .`，用 `docker save -o coda-image.tar coda-local:1` 导出镜像后通过可信通道传输。在服务器执行 `docker load -i coda-image.tar`，在 compose.yaml 的 coda 下把 `build: .` 改为 `image: coda-local:1`，执行 `docker compose up -d --no-build --wait`。镜像不含账本。
+
+同一主机的 Caddy 可用下方配置自动申请证书，确保公网可访问 80、443。不要把 Docker 管理端口、数据库、18779 或 18782 暴露到公网。首次在自己电脑打开域名申请，在服务器终端执行批准命令。授权后用另一台设备测试。
+
+```caddyfile
+class.example.org {
+    reverse_proxy 127.0.0.1:18779
+}
 ```
 
-```toml
-# 课达主机 frpc.toml
-serverAddr = "tunnel.example.org"
-serverPort = 7000
-auth.method = "token"
-auth.token = "{{ .Envs.FRP_TOKEN }}"
-transport.tls.enable = true
-transport.tls.trustedCaFile = "/etc/frp/ca.crt"
-transport.tls.serverName = "tunnel.example.org"
-[[proxies]]
-name = "coda"
-type = "tcp"
-localIP = "127.0.0.1"
-localPort = 18779
-remotePort = 18779
+已有 Nginx 可在自己的 HTTPS server 内使用下方配置。保留客户端原始 Host、Origin 和 X-Pair-Secret，避免记录 Cookie、请求头和正文。禁止缓存登录态和业务 API。代理在另一台机器时使用私有隧道回到服务机回环端口，容器内的 localhost 指向代理容器自身。
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:18779;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_http_version 1.1;
+    proxy_read_timeout 90s;
+    client_max_body_size 8m;
+    proxy_buffering off;
+}
 ```
 
-先在服务器运行 `frps -c frps.toml`，再在课达主机运行 `frpc -c frpc.toml`。服务端证书应匹配 tunnel.example.org，客户端 ca.crt 来自签发该证书的可信 CA。请用自己的证书路径。已有隧道不要重写共享配置。对访问入口设置限流和访问范围，不记录请求体、Cookie、认证头或完整查询参数。
+## 验收、备份和升级
 
-HTTPS 地址须与 --origin 完全一致，不带末尾斜线，不挂子路径。保留 Host、Origin、Authorization 和 Cookie。切换域名后先在电脑重新批准管理设备，再让手机打开同一网址并独立申请「只能看」。在手机「课程」和电脑比对同一周，再用「课时」核对一名学生的余额。AI 也用这个 HTTPS 地址。浏览器有限时授权，清理网站数据、换浏览器或过期后可能需要重新批准。
+- 站点下的 /openapi.json 应显示本站地址和 8 个接口。403 先检查 Host、Origin、端口及 .env。手机无法连接时检查证书、同一网络和防火墙。只有 localhost 与 127.0.0.1 的本机环境可在 HTTP 下享受浏览器安全上下文，本项目的本机入口固定使用 127.0.0.1。
+- 首次使用虚构学生验证报名、排课、记课、撤销，重启后核对流水。每个实例只运行一个副本。不要执行清卷操作，固定 Compose 项目名和目录。切换项目名会创建另一个卷。
+- 备份前核对离线队列和待确认申请，停止写入。以下命令在 macOS/Linux 执行，备份放在仓库外受保护的目录。备份含设备授权和附件，请限制访问。用 `docker compose start` 恢复服务。
 
-## 长期开机
-
-可在 Linux 用 systemd 管理。假设专用用户 coda、项目在 /opt/coda、已用该用户初始化 /home/coda/.coda-web。按实际修改下列内容，保存为 /etc/systemd/system/coda.service。先停手工进程。
-
-```ini
-[Unit]
-Description=Coda lessons
-After=network.target
-[Service]
-User=coda
-WorkingDirectory=/opt/coda
-Environment=CODA_HOME=/home/coda/.coda-web
-ExecStart=/usr/bin/python3 /opt/coda/coda.py --origin https://lessons.example.org
-Restart=on-failure
-UMask=0077
-[Install]
-WantedBy=multi-user.target
+```sh
+umask 077
+docker compose stop
+docker compose run --rm --no-deps -T --entrypoint tar coda -C /data -czf - . > "../ledger-$(date +%Y%m%d-%H%M%S).tar.gz"
+docker compose start
 ```
 
-执行 `sudo systemctl daemon-reload`、`sudo systemctl enable --now coda`，再用 `systemctl status coda` 核对。Mac 可保持启动终端运行，避免休眠。公网入口和隧道也需持续运行。
+恢复先用新项目和空卷。将备份改为实际路径，确认新项目名未使用。恢复后在独立地址、原地址停写的情况下核对学生、课时、附件和授权。不要覆盖有数据的卷。
 
-## 备份和迁移
+```sh
+docker compose -p coda_restore run --rm --no-deps -T --entrypoint sh coda -c 'test -z "$(ls -A /data)" && tar -xzf - -C /data' < ../ledger.tar.gz
+```
 
-- `python3 coda.py backup` 生成数据库快照到数据目录的 backups。需要每天备份时，在同一用户的定时任务中每天运行一次，如 `0 4 * * * cd /opt/coda && /usr/bin/python3 coda.py backup`。默认保留 30 份，缺少系统废纸篓命令时旧快照保留，需检查容量。
-- 快照不含附件。迁移或升级前，暂停所有设备写入，等待上传队列清空，停服务，将整个数据目录连同附件、证书、授权状态安全保存到另一块受控磁盘。不要只取正在写入的 db 文件。用原用户、原数据路径和新版程序重启，核对课表、流水、余额和附件。
-- 恢复先停服务，保留现状，在独立目录恢复一致的完整副本。若只回退数据库，先核对快照时间、后续流水与附件差异，把独立副本内原有 lessons.db、同名 -wal 和 -shm 一起移出，再把快照放成 lessons.db。用独立浏览器配置、独立端口验证，确认后再切换。旧快照可能恢复曾撤销的设备，联网前重新检查授权。
+升级时保留 .env、项目名和卷，备份后在原目录更新代码，执行 `docker compose up -d --build --wait`。恢复测试通过再决定是否停用旧实例。此版不附带私人隧道、Mac 定时任务、原生签课表识别或个人收件台。备份和域名续期由部署者管理。
 
-## 排错和验收
+## 维护和验证
 
-403 先核对访问域名和权限，401 核对设备授权，409 重新读当周课表和流水，507 检查磁盘和上传暂存。写入超时先查记录。恢复时若出现空名单，先核对启动账号与 CODA_HOME，暂停写入。代码自测用 `python3 -B -m unittest discover -s 测试工作流`，跨时区测试用 `TZ=America/Los_Angeles node 测试工作流/beijing.cjs`。只使用临时账本。
+唯一的课务实现放在 runtime/src，构建目标是 //runtime:lesson。SQLite 与文件适配器在 runtime，空账本来自 empty.sql。网页资源在 web，设备授权和 AI 网关在 deploy。不要把个人站点、编译好的内核、数据库、日志或设备密钥打进镜像或提交到仓库。
+
+- Dockerfile 从固定的 [Rattle 源码](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56) 与 [第三方编译器构建](https://github.com/aarondcarr/rattle-automata/releases/tag/build-3237c1496) 编译课务代码。更新工具时同时核对来源、版本、许可证和文件摘要。checked=off 表示不复用外部证明结果。不要将构建缓存或编译器放入运行镜像。
+- 修改数据库结构时同时提供既有卷升级路径、空库初始化和回退测试。只改变 empty.sql 不会更新已有账本。
+- 回归测试在独立的临时容器里创建虚构学生。安装 Node.js 22 或更高版本、playwright-core 和 Chrome，留空本机 28779 端口。执行以下命令。测试包括首次授权、MCP、API、草稿去重与拒绝、撤销密钥、断网重开、冲突保护和扣课后回读。预期冲突返回 409，最终输出 PASS。
+
+```sh
+docker build --platform linux/amd64 -t coda-check .
+sh tests/run.sh coda-check
+```

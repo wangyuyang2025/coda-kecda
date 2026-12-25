@@ -1,0 +1,424 @@
+#![dialect(Rust)]
+use super::{batch,Reply,bad,ok,scalar,error,query_name,replay};
+pub fn handles(path:&str)->bool {
+    matches!(path, "/v1/students/pause"|"/v1/students/resume"|"/v1/students/enroll"|
+        "/v1/students/rename"|"/v1/students/merge"|"/v1/students/remove"|"/v1/students/renamed"|
+        "/v1/packages"|"/v1/packages/save"|"/v1/packages/delete"|"/v1/packages/sync")
+}
+fn sql(s:&str)->Option<String> { scalar(s,&[]) }
+fn table(name:&str)->Option<bool> {
+    Some(scalar("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?", &[name])?=="1")
+}
+fn valid_id(s:&str,max:usize)->bool {
+    !s.is_empty() && s.chars().count()<=max && s.chars().all(|c| c.is_alphanumeric() || c=='-' || c=='_')
+}
+
+// Connection-local request state. No caller-supplied strings become SQL.
+const INIT:&str="
+CREATE TEMP TABLE IF NOT EXISTS rr(body,src,today,at,ts,a,b,day,pid);
+DELETE FROM rr;
+CREATE TEMP VIEW IF NOT EXISTS rr_live AS SELECT * FROM ledger l WHERE kind!='void'
+ AND NOT EXISTS(SELECT 1 FROM ledger v WHERE v.kind='void' AND v.target=l.id);
+CREATE TEMP VIEW IF NOT EXISTS rr_weeks AS WITH RECURSIVE w(id,mon) AS (
+ SELECT id,date(start,'-6 days','weekday 1') FROM packages WHERE start IS NOT NULL AND end IS NOT NULL
+ UNION ALL SELECT w.id,date(mon,'+7 days') FROM w JOIN packages p USING(id) WHERE date(mon,'+7 days')<=p.end)
+ SELECT p.id,p.student,p.note,mon,date(mon,'+6 days') sun,coalesce(j.value,p.per_week) n,
+ 'pkg-'||p.id||'-'||mon base FROM w JOIN packages p USING(id)
+ LEFT JOIN json_each(CASE WHEN json_valid(p.weeks) THEN p.weeks ELSE '{}' END) j ON j.key=mon;
+CREATE TEMP VIEW IF NOT EXISTS rr_packages AS SELECT p.rowid ord,p.student,json_object(
+ 'id',id,'student',student,'start',start,'end',end,'perWeek',per_week,'note',ifnull(note,''),
+ 'weeks',json(CASE WHEN json_valid(weeks) AND json_type(weeks)='object' THEN weeks ELSE '{}' END),
+ 'weekList',(SELECT json_group_array(json_object('monday',mon,'sunday',sun,'count',n,'state',
+ CASE WHEN sun<today THEN 'done' WHEN mon<=today THEN 'now' ELSE 'later' END) ORDER BY mon)
+ FROM rr_weeks,rr WHERE rr_weeks.id=p.id)) item FROM packages p;
+CREATE TEMP TABLE IF NOT EXISTS rr_drop(id,student,date,delta);
+CREATE TEMP TABLE IF NOT EXISTS rr_add(id,student,date,delta,note);
+CREATE TEMP VIEW IF NOT EXISTS rr_want AS SELECT base,student,sun,-n delta,
+ '课包 '||strftime('%m/%d',mon)||' 起这一周扣 '||n||' 节'||CASE WHEN ifnull(note,'')='' THEN '' ELSE '（'||note||'）' END note
+ FROM rr_weeks,rr WHERE sun<today AND n>0;
+CREATE TEMP VIEW IF NOT EXISTS rr_charged AS SELECT *,substr(id,1,instr(id||'#','#')-1) base FROM rr_live WHERE id GLOB 'pkg-*'";
+
+fn init(body:&str,source:&str)->Option<()> {
+    batch(INIT)?;
+    scalar("INSERT INTO rr SELECT ?1,?2,date('now','+8 hours'),strftime('%Y-%m-%dT%H:%M:%f+08:00','now','+8 hours'),
+     strftime('%Y-%m-%dT%H:%M:%f000','now'),trim(coalesce(?1->>'from',?1->>'name',?1->>'student','')),
+     trim(?1->>'to'),coalesce(nullif(?1->>'date',''),date('now','+8 hours')),
+     coalesce(nullif(?1->>'id',''),lower(hex(randomblob(4))))",&[body,source])?;
+    Some(())
+}
+fn sync(dry:bool)->Option<String> {
+    batch("DELETE FROM rr_drop; DELETE FROM rr_add;
+    INSERT INTO rr_drop SELECT id,student,date,delta FROM rr_charged c WHERE NOT EXISTS(
+     SELECT 1 FROM rr_want w WHERE w.base=c.base AND w.student=c.student AND w.delta=c.delta) ORDER BY date,sort_ts,seq;
+    INSERT INTO rr_add WITH RECURSIVE ids(base,k,id) AS (
+     SELECT base,1,base FROM rr_want w WHERE EXISTS(SELECT 1 FROM students WHERE name=w.student)
+     AND NOT EXISTS(SELECT 1 FROM rr_charged c WHERE c.base=w.base AND c.student=w.student AND c.delta=w.delta)
+     UNION ALL SELECT base,k+1,base||'#'||(k+1) FROM ids WHERE EXISTS(SELECT 1 FROM ledger WHERE ledger.id=ids.id))
+     SELECT ids.id,w.student,w.sun,w.delta,w.note FROM ids JOIN rr_want w USING(base)
+     WHERE NOT EXISTS(SELECT 1 FROM ledger WHERE ledger.id=ids.id) ORDER BY base")?;
+    if !dry {
+        batch("INSERT INTO ledger(id,student,kind,date,delta,note,target,created_at,sort_ts,source)
+         SELECT lower(hex(randomblob(16))),student,'void',date,-delta,'课包改了，重新按周扣',id,at,ts,src FROM rr_drop,rr;
+         INSERT INTO ledger(id,student,kind,date,delta,note,created_at,sort_ts,source)
+         SELECT id,student,'adjust',date,delta,note,at,ts,src FROM rr_add,rr")?;
+    }
+    scalar("SELECT json_object('added',(SELECT json_group_array(json_object('id',id,'student',student,'date',date,'delta',delta,'note',note)) FROM rr_add),
+     'voided',(SELECT json_group_array(json_object('id',id,'student',student,'date',date,'delta',delta)) FROM rr_drop),
+     'dry_run',json(?))",&[if dry {"true"} else {"false"}])
+}
+fn packages(student:&str)->Option<String> {
+    scalar("SELECT json_object('packages',json_group_array(json(item) ORDER BY ord)) FROM rr_packages WHERE ?1='' OR student=?1",&[student])
+}
+fn change_package(delete:bool)->Reply {
+    let student=sql("SELECT trim(body->>'student') FROM rr")?;
+    if delete {
+        if sql("SELECT json_type(body,'$.id')='text' AND length(body->>'id')>0 FROM rr")?!="1" { return bad("课包编号不对"); }
+    } else {
+        if !valid_id(&sql("SELECT pid FROM rr")?,80) { return bad("课包编号不对"); }
+        if sql("SELECT json_type(body,'$.student')='text' AND trim(body->>'student') IN (SELECT name FROM students)
+         AND coalesce(json_type(body,'$.id'),'null') IN ('text','null')
+         AND date(s,'+0 days')=s AND date(e,'+0 days')=e AND julianday(e)-julianday(s) BETWEEN 0 AND 366
+         AND json_type(body,'$.perWeek')='integer' AND n BETWEEN 1 AND 20
+         AND coalesce(json_type(body,'$.weeks'),'null') IN ('object','null')
+         AND NOT EXISTS(SELECT 1 FROM json_each(body,'$.weeks') WHERE date(key,'+0 days')=key AND (type!='integer' OR value NOT BETWEEN 0 AND n))
+         AND NOT EXISTS(SELECT 1 FROM packages WHERE student=trim(body->>'student') AND id!=pid AND start<=e AND end>=s)
+         FROM (SELECT *,body->>'start' s,body->>'end' e,body->>'perWeek' n FROM rr)")?!="1" {
+            return bad("请核对学生、课包日期、重叠时段和每周节数");
+        }
+    }
+    sql("DELETE FROM packages WHERE id=(SELECT pid FROM rr)")?;
+    if !delete {
+        sql("INSERT INTO packages(id,student,start,end,per_week,note,weeks,source)
+         SELECT pid,trim(body->>'student'),body->>'start',body->>'end',body->>'perWeek',
+         CASE WHEN json_type(body,'$.note')='text' THEN substr(trim(body->>'note'),1,40) ELSE '' END,
+         (SELECT json_group_object(m,n) FROM (SELECT date(key,'-6 days','weekday 1') m,value n,max(id)
+         FROM json_each(body,'$.weeks') WHERE date(key,'+0 days')=key AND value!=body->>'perWeek' GROUP BY m)),src FROM rr")?;
+    }
+    let receipt=sync(false)?;
+    ok(scalar("SELECT json_set(?1,?2,pid,'$.sync',json(?3)) FROM rr",
+        &[&packages(&student)?,if delete {"$.deleted"} else {"$.saved"},&receipt])?)
+}
+
+// Called inside the hours/edit transaction. The caller commits only on 200.
+pub fn add_week(student:&str,monday:&str,n:&str,source:&str)->Reply {
+    if !matches!(n.parse::<u32>(),Ok(1..=20)) { return bad("课包这周扣几节：1 到 20"); }
+    init("{}",source)?;
+    scalar("UPDATE rr SET a=?,day=?,b=cast(? AS INTEGER)",&[student,monday,n])?;
+    if sql("SELECT a IN(SELECT name FROM students) AND date(day,'+0 days')=day AND strftime('%w',day)='1'
+     AND NOT EXISTS(SELECT 1 FROM packages WHERE student=a AND start<=date(day,'+6 days') AND end>=day) FROM rr")?!="1" {
+        return bad("学生、周一日期不对，或这周已有课包");
+    }
+    sql("UPDATE rr SET pid=coalesce((SELECT id FROM packages WHERE student=a AND note='补记录'
+     AND (end=date(day,'-1 day') OR start=date(day,'+7 days')) ORDER BY rowid LIMIT 1),pid)")?;
+    batch("DROP TABLE IF EXISTS temp.rr_join;
+     CREATE TEMP TABLE rr_join AS SELECT mon,n FROM rr_weeks,rr WHERE id=pid UNION ALL SELECT day,b FROM rr;
+     DELETE FROM packages WHERE id=(SELECT pid FROM rr);
+     INSERT INTO packages(id,student,start,end,per_week,note,weeks,source)
+     SELECT pid,a,min(mon),date(max(mon),'+6 days'),max(n),'补记录',
+     (SELECT json_group_object(mon,n) FROM rr_join WHERE n<(SELECT max(n) FROM rr_join)),src FROM rr,rr_join")?;
+    ok(sync(false)?)
+}
+
+fn state(name:&str)->Option<String> {
+    let snap=scalar(replay::SNAPSHOT,&[name,name])?;
+    let s=replay::balances(&snap,true)?;
+    scalar("SELECT json_object('has_start',json(?1->'has_start'),'remaining',?1->>'remaining',
+      'pending',?1->>'pending','total',?1->>'total','unleft',?1->>'unleft')",&[&s])
+}
+fn enroll()->Reply {
+    // AdminView.swift sends the optional decimal as text. Validate it before
+    // casting: SQLite alone would silently coerce malformed text to zero.
+    if sql("SELECT json_type(body,'$.money')='text' AND body->>'money'!='' FROM rr")?=="1" {
+        let amount=sql("SELECT json_quote(body->>'money') FROM rr")?;
+        let digits=amount.strip_prefix('"')?.strip_suffix('"')?;
+        let (whole,frac)=digits.split_once('.').unwrap_or((digits,""));
+        if whole.is_empty() || !whole.bytes().all(|c|c.is_ascii_digit()) ||
+           digits.ends_with('.') || frac.len()>2 || !frac.bytes().all(|c|c.is_ascii_digit()) {
+            return bad("金额不对");
+        }
+        sql("UPDATE rr SET body=json_set(body,'$.money',cast(body->>'money' AS NUMERIC))")?;
+    }
+    let name=sql("SELECT a FROM rr")?;
+    if name.is_empty() || name.chars().count()>40 || name.chars().any(|c| c.is_control() || "、,，/".contains(c))
+        || sql("SELECT json_type(body,'$.name')='text' AND json_type(body,'$.count')='integer'
+         AND body->>'count' BETWEEN 1 AND 500 AND date(day,'+0 days')=day
+         AND coalesce(json_type(body,'$.paused'),'false') IN ('true','false')
+         AND (amount IS NULL OR amount='' OR (json_type(body,'$.money') IN ('integer','real')
+            AND amount BETWEEN 0 AND 1000000 AND round(amount,2)=amount))
+         FROM (SELECT *,body->>'money' amount FROM rr)")?!="1" {
+        return bad("请核对姓名、课时、日期、金额和暂停状态");
+    }
+    sql("UPDATE rr SET b=CASE WHEN json_type(body,'$.client_id') IS NOT NULL THEN body->>'client_id' ELSE body->>'id' END")?;
+    if sql("SELECT b IS NOT NULL FROM rr")?=="1" {
+        let cid=sql("SELECT b FROM rr")?;
+        if !valid_id(&cid,40) || cid.chars().count()<8 || sql("SELECT typeof(b) FROM rr")?!="text" {
+            return bad("请求编号不对");
+        }
+        let dup=sql("SELECT student=a AND kind='enroll' FROM rr,client_ids WHERE client_id=b")?;
+        if dup=="1" { return ok(sql("SELECT json_object('student',a,'duplicate',json('true')) FROM rr")?); }
+        if !dup.is_empty() { return Some(error(409,"这条记录编号已经用过")); }
+    }
+    if sql("SELECT a IN (SELECT name FROM students) FROM rr")?=="1" { return bad("已经在名单里了"); }
+    batch("UPDATE rr SET pid=lower(hex(randomblob(16)));
+     INSERT INTO students(name,paused_since,source) SELECT a,CASE WHEN body->>'paused' THEN day END,src FROM rr;
+     INSERT INTO ledger(id,student,kind,date,delta,note,created_at,sort_ts,source)
+      SELECT pid,a,'opening',day,0,'新生报名',at,ts,src FROM rr;
+     INSERT INTO ledger(id,student,kind,date,delta,note,money,created_at,sort_ts,source)
+      SELECT lower(hex(randomblob(16))),a,'payment',day,body->>'count',
+       coalesce(nullif(CASE WHEN json_type(body,'$.note')='text' THEN substr(trim(body->>'note'),1,200) END,''),'新生报名'),
+       CASE WHEN nullif(body->>'money','') IS NOT NULL THEN rtrim(rtrim(printf('%.2f',body->>'money'),'0'),'.') END,at,ts,src FROM rr;
+     INSERT INTO client_ids(client_id,student,kind,tx,at)
+      SELECT b,a,'enroll',(SELECT id FROM ledger ORDER BY seq DESC LIMIT 1),at FROM rr WHERE b IS NOT NULL")?;
+    ok(scalar("SELECT json_object('student',a,'duplicate',json('false'),'opening',pid,
+     'payment',(SELECT id FROM ledger ORDER BY seq DESC LIMIT 1),'paused',paused_since,'state',json(?))
+     FROM rr JOIN students ON name=a",&[&state(&name)?])?)
+}
+fn remove()->Reply {
+    if sql("SELECT EXISTS(SELECT 1 FROM courses c,json_each(c.students) j WHERE removed=0 AND j.value=a)
+     OR EXISTS(SELECT 1 FROM week_changes w,json_each(w.students) j WHERE w.type='add' AND j.value=a)
+     OR EXISTS(SELECT 1 FROM rr_live WHERE student=a AND kind!='opening') FROM rr")?=="1" {
+        return bad("仍有课程或有效流水，不能删除");
+    }
+    let result=sql("SELECT json_object('removed',a,'voided',(SELECT json_group_array(id ORDER BY date,sort_ts,seq)
+     FROM rr_live WHERE student=a)) FROM rr")?;
+    batch("INSERT INTO ledger(id,student,kind,date,delta,note,target,created_at,sort_ts,source)
+     SELECT lower(hex(randomblob(16))),a,'void',date,-delta,'删除学生',id,at,ts,src FROM rr,rr_live WHERE student=a;
+     DELETE FROM students WHERE name=(SELECT a FROM rr)")?;
+    ok(result)
+}
+fn renamed()->Reply {
+    batch("CREATE TEMP TABLE IF NOT EXISTS rr_steps(old PRIMARY KEY,new); DELETE FROM rr_steps;
+     INSERT OR REPLACE INTO rr_steps SELECT raw->>'from_student',student FROM ledger
+     WHERE json_valid(raw) AND json_type(raw,'$.from_student')='text' AND raw->>'from_student' NOT IN ('',student) ORDER BY seq")?;
+    if table("note_aliases")? {
+        sql("INSERT OR IGNORE INTO rr_steps SELECT substr(x.source_key,instr(x.source_key,'|')+1),n.student
+         FROM note_aliases x JOIN notes n ON n.id=x.note_id WHERE substr(x.source_key,instr(x.source_key,'|')+1) NOT IN ('',n.student) ORDER BY x.rowid")?;
+    }
+    ok(sql("WITH RECURSIVE chain(first,last) AS (SELECT old,new FROM rr_steps WHERE old NOT IN (SELECT name FROM students)
+     UNION SELECT first,new FROM chain JOIN rr_steps ON old=last WHERE last NOT IN (SELECT name FROM students))
+     SELECT json_group_object(first,last) FROM chain WHERE last IN (SELECT name FROM students)")?)
+}
+
+fn request(action:&str,query:&str,body:&str,key:&str,write:bool)->Reply {
+    let src=scalar("SELECT CASE role WHEN 'desktop' THEN 'desktop:' ELSE 'phone:' END||no FROM phones
+      WHERE key_hash=sha256(?) AND revoked_at IS NULL AND (role IN ('full','desktop','admin') OR (?='read' AND role='view'))",
+      &[key,if write {"write"} else {"read"}])?;
+    if src.is_empty() { return Some(error(403,"没有权限")); }
+    if action=="packages" {
+        let name=if query.is_empty() || query=="student=" {String::new()} else {
+            if !query.starts_with("student=") || query.contains('&') { return bad("只接受一个学生"); }
+            match query_name(&query[8..]) {Some(v)=>v,None=>return bad("学生名无效")}
+        };
+        init("{}",&src)?;
+        return ok(packages(&name)?);
+    }
+    if !query.is_empty() { return bad("不接受查询参数"); }
+    if action=="renamed" { return renamed(); }
+    if body.bytes().any(|v|v<32) || scalar("SELECT CASE WHEN json_valid(?1) THEN json_type(?1)='object'
+     AND (SELECT count(*)=count(DISTINCT key) FROM json_each(?1)) AND NOT EXISTS(
+      SELECT 1 FROM json_tree(?1) WHERE type='text' AND instr(value,char(0))>0) END",&[body])?!="1" {
+        return bad("请使用有效 JSON 对象");
+    }
+    init(body,&src)?;
+    let allowed=match action {
+        "pause"=>"name,date", "resume"|"remove"=>"name", "rename"=>"from,to",
+        "merge"=>"from,to,dry_run", "sync"=>"dry_run", "delete"=>"id,student",
+        "enroll"=>"name,count,date,paused,note,money,id,client_id",
+        _=>"id,student,start,end,perWeek,note,weeks,delete",
+    };
+    if scalar("SELECT NOT EXISTS(SELECT 1 FROM json_each(body) WHERE instr(','||?||',',','||key||',')=0 OR instr(key,',')>0)
+      AND coalesce(json_type(body,'$.dry_run'),'false') IN ('true','false')
+      AND coalesce(json_type(body,'$.delete'),'false') IN ('true','false')
+      AND NOT EXISTS(SELECT 1 FROM json_each(body) WHERE key IN ('name','student','from','to')
+        AND (type!='text' OR instr(value,char(10))>0 OR instr(value,char(13))>0 OR instr(value,char(9))>0)) FROM rr",&[allowed])?!="1" {
+        return bad("参数不对");
+    }
+    let dry=sql("SELECT body->>'dry_run' FROM rr")?=="1";
+    match action {
+        "save"|"delete"=>return change_package(action=="delete" || sql("SELECT json_type(body,'$.delete') FROM rr")?=="true"),
+        "sync"=>return ok(sync(dry)?),
+        "enroll"=>return enroll(),
+        _=>{}
+    }
+    if sql("SELECT a IN(SELECT name FROM students) AND coalesce(json_type(body,'$.from'),json_type(body,'$.name'))='text' FROM rr")?!="1" {
+        return bad("没有这个学生");
+    }
+    match action {
+        "remove"=>remove(),
+        "pause"|"resume"=>{
+            if action=="pause" && sql("SELECT date(day,'+0 days')=day FROM rr")?!="1" {return bad("日期不对");}
+            sql(if action=="pause" {"UPDATE students SET paused_since=(SELECT day FROM rr) WHERE name=(SELECT a FROM rr)"}
+                else {"UPDATE students SET paused_since=NULL,in_roster=1 WHERE name=(SELECT a FROM rr)"})?;
+            ok(sql("SELECT json_object('student',name,'paused_since',paused_since) FROM students,rr WHERE name=a")?)
+        }
+        _=>move_student(action=="merge",dry),
+    }
+}
+pub fn route(method:&str,path:&str,query:&str,body:&str,key:&str)->Reply {
+    let action=path.rsplit('/').next()?;
+    let write=!matches!(action,"packages"|"renamed");
+    if method!=if write {"POST"} else {"GET"} { return Some(error(405,"方法不对")); }
+    if sql(if write {"BEGIN IMMEDIATE"} else {"BEGIN"}).is_none() { return Some(error(503,"账本忙")); }
+    super::finish(request(action,query,body,key,write))
+}
+
+fn move_student(merge:bool,dry:bool)->Reply {
+    let a=sql("SELECT a FROM rr")?;
+    let b=sql("SELECT b FROM rr")?;
+    if a==b || b.is_empty() || sql("SELECT json_type(body,'$.to') FROM rr")?!="text" {return bad("请写新名字");}
+    if merge {
+        if sql("SELECT b IN (SELECT name FROM students) FROM rr")?!="1" {return bad("两个名字都要在名单里");}
+        if sql("SELECT EXISTS(SELECT 1 FROM rr_live l JOIN rr_live r USING(date,time)
+         WHERE l.student=a AND r.student=b AND l.kind IN ('lesson','leave') AND r.kind IN ('lesson','leave') AND l.time!='')
+         OR EXISTS(SELECT 1 FROM packages p JOIN packages q ON p.student=a AND q.student=b
+         WHERE p.start<=q.end AND p.end>=q.start) FROM rr")?=="1" {return bad("同一时段记过课或课包时间重叠");}
+    } else if b.chars().count()>12 || b.chars().all(|c|c.is_numeric()) ||
+        b.chars().any(|c|c.is_whitespace() || c.is_control() || "、,，/|\\".contains(c)) ||
+        sql("SELECT b=body->>'to' AND b NOT IN (SELECT name FROM students) FROM rr")?!="1" {
+        return bad("新名字不合规或已在名单里");
+    }
+    batch("UPDATE rr SET pid=(SELECT id FROM rr_live WHERE student IN (a,b) AND kind='opening'
+      AND (SELECT count(DISTINCT student) FROM rr_live WHERE student IN (a,b) AND kind='opening')=2
+      ORDER BY date,sort_ts,seq LIMIT 1)")?;
+    let info=sql("SELECT json_object('from',a,'to',b,'records',(SELECT count(*) FROM ledger WHERE student=a),
+     'courses',(SELECT count(*) FROM courses WHERE removed=0 AND a IN (SELECT value FROM json_each(students))),
+     'photos',0,'openingDropped',coalesce((SELECT student||' '||date||' 起始余额 '||delta FROM ledger WHERE id=pid),''),
+     'service',json('false'),'paused',json(iif((SELECT paused_since FROM students WHERE name=a) IS NULL,'false','true'))) FROM rr")?;
+    if dry {return ok(info);}
+    let before=state(&a)?;
+    batch("INSERT INTO ledger(id,student,kind,date,delta,target,note,created_at,sort_ts,source)
+     SELECT lower(hex(randomblob(16))),student,'void',date,-delta,id,'合并 '||a||' → '||b||'：保留较新的起始余额',at,ts,src
+     FROM rr,ledger WHERE id=pid;
+     DROP TABLE IF EXISTS temp.rr_old;
+     CREATE TEMP TABLE rr_old AS SELECT l.*,substr(id,1,instr(id||'#','#')-1) base FROM rr_live l,rr WHERE student=a;
+     INSERT INTO ledger(id,student,kind,date,units,delta,time,course,teacher,note,created_at,sort_ts,source,raw,money)
+     WITH RECURSIVE ids(base,k,tid) AS (SELECT base,1,base FROM rr_old WHERE id GLOB 'pkg-*'
+       UNION ALL SELECT base,k+1,base||'#'||(k+1) FROM ids WHERE EXISTS(SELECT 1 FROM ledger WHERE id=tid))
+     SELECT CASE WHEN id GLOB 'pkg-*' THEN (SELECT tid FROM ids WHERE ids.base=o.base AND NOT EXISTS(SELECT 1 FROM ledger WHERE id=tid))
+       ELSE 'mv-'||lower(hex(randomblob(6))) END,b,kind,date,units,delta,time,course,teacher,coalesce(note,'')||'（原 '||a||'）',
+       coalesce(created_at,at),sort_ts,src,json_object('moved_from',id,'from_student',a),
+       coalesce(nullif(money,''),CASE WHEN kind='payment' AND json_valid(raw) THEN raw->>'money' END)
+       FROM rr_old o,rr ORDER BY date,sort_ts,seq")?;
+    scalar("INSERT INTO ledger(id,student,kind,date,delta,note,target,created_at,sort_ts,source)
+     SELECT lower(hex(randomblob(16))),a,'void',date,-delta,?||b,id,at,ts,src FROM rr_old,rr ORDER BY date,sort_ts,seq",
+     &[if merge {"合并到 "} else {"改名为 "}])?;
+    let links=move_links()?;
+    if merge { sql("DELETE FROM students WHERE name=(SELECT a FROM rr)")?; }
+    else {sql("UPDATE students SET name=(SELECT b FROM rr) WHERE name=(SELECT a FROM rr)")?;}
+    let after=state(&b)?;
+    if !merge && before!=after { return Some(error(500,"改名前后余额不一致")); }
+    if merge {
+        ok(scalar("SELECT json_object('merged',json_set(json_patch(?1,?2),'$.records_moved',
+         (SELECT count(*) FROM rr_old),'$.state',json(?3)))",&[&info,&links,&after])?)
+    } else {
+        ok(scalar("SELECT json_set(?1,'$.renamed',json_object('from',a,'to',b,'service',json('false')),
+         '$.records',(SELECT count(*) FROM rr_old),'$.state',json(?2)) FROM rr",&[&links,&after])?)
+    }
+}
+
+// JSON arrays are matched by exact element. Preserve the original order, custom
+// course titles and historical versions (students is encoded as a JSON string).
+fn move_links()->Option<String> {
+    batch("CREATE TEMP TABLE IF NOT EXISTS rr_lists(old PRIMARY KEY);
+     DELETE FROM rr_lists;
+     INSERT OR IGNORE INTO rr_lists SELECT students FROM courses;
+     INSERT OR IGNORE INTO rr_lists SELECT students FROM week_changes WHERE students IS NOT NULL;
+     CREATE TEMP VIEW IF NOT EXISTS rr_swap AS SELECT old,
+       (SELECT group_concat(value,'、' ORDER BY key) FROM json_each(old)) old_title,
+       (SELECT json_group_array(v ORDER BY i) FROM (SELECT CASE value WHEN a THEN b ELSE value END v,min(key) i
+        FROM json_each(old) GROUP BY v)) fresh FROM rr_lists,rr
+       WHERE CASE WHEN json_valid(old) THEN a IN (SELECT value FROM json_each(old)) ELSE 0 END;
+     CREATE TEMP VIEW IF NOT EXISTS rr_titles AS SELECT *, (SELECT group_concat(value,'、' ORDER BY key)
+        FROM json_each(fresh)) title FROM rr_swap")?;
+    let mut versions="0".to_string();
+    if table("course_versions")? {
+        batch("INSERT OR IGNORE INTO rr_lists SELECT j.value->>'students' FROM course_versions,json_each(rows) j;
+         UPDATE course_versions SET rows=(SELECT json_group_array(json(CASE WHEN t.old IS NULL THEN j.value ELSE
+          json_set(j.value,'$.students',t.fresh,'$.name',CASE WHEN j.value->>'name'=t.old_title THEN t.title ELSE j.value->>'name' END)
+          END) ORDER BY j.key) FROM json_each(rows) j LEFT JOIN rr_titles t ON j.value->>'students'=t.old)
+          WHERE EXISTS(SELECT 1 FROM json_each(rows) j JOIN rr_titles t ON j.value->>'students'=t.old)")?;
+        versions=sql("SELECT changes()")?;
+    }
+    sql("UPDATE courses SET students=t.fresh,name=CASE WHEN name=t.old_title THEN t.title ELSE name END
+        FROM rr_titles t WHERE students=t.old")?;
+    let courses=sql("SELECT changes()")?;
+    sql("UPDATE week_changes SET students=t.fresh,name=CASE WHEN name=t.old_title THEN t.title ELSE name END
+        FROM rr_titles t WHERE students=t.old")?;
+    let changes=sql("SELECT changes()")?;
+    batch("UPDATE packages SET student=b FROM rr WHERE student=a;
+      DROP TABLE IF EXISTS temp.rr_notes;
+      CREATE TEMP TABLE rr_notes AS SELECT id,source_key old,'inbox:'||date||'|'||b fresh FROM notes,rr
+      WHERE student=a AND source_key='inbox:'||date||'|'||a")?;
+    if sql("SELECT count(*) FROM rr_notes")?!="0" {
+        batch("INSERT OR IGNORE INTO note_aliases(source_key,note_id,at) SELECT old,id,at FROM rr_notes,rr;
+         INSERT INTO note_edits(note_id,at,source,student,date,old_text,new_text)
+          SELECT n.id,at,'合并 '||a||'→'||b,b,n.date,n.text,n.text FROM notes n JOIN rr_notes r USING(id),rr
+          WHERE EXISTS(SELECT 1 FROM notes WHERE source_key=r.fresh);
+         UPDATE notes SET source_key=CASE WHEN EXISTS(SELECT 1 FROM notes x WHERE x.source_key=r.fresh)
+          THEN 'inbox-merged:'||notes.id ELSE r.fresh END FROM rr_notes r WHERE notes.id=r.id")?;
+    }
+    let merged=sql("SELECT count(*) FROM notes n JOIN rr_notes r USING(id) WHERE n.source_key='inbox-merged:'||n.id")?;
+    sql("UPDATE notes SET student=b FROM rr WHERE student=a")?;
+    if table("gap_dismissed")? {
+        batch("INSERT OR IGNORE INTO gap_dismissed(student,date,time,at,source)
+         SELECT b,date,time,g.at,source FROM gap_dismissed g,rr WHERE student=a;
+         DELETE FROM gap_dismissed WHERE student=(SELECT a FROM rr)")?;
+    }
+    if table("client_ids")? {sql("UPDATE client_ids SET student=b FROM rr WHERE student=a")?;}
+    if table("edits")? {sql("UPDATE edits SET student=b FROM rr WHERE student=a")?;}
+    let preps=move_preps()?;
+    let inbox=move_inbox()?;
+    scalar("SELECT json_object('courses',cast(? AS INTEGER),'versions',cast(? AS INTEGER),'week_changes',cast(? AS INTEGER),
+     'notesMerged',cast(? AS INTEGER),'preps',cast(? AS INTEGER),'inbox',cast(? AS INTEGER))",
+     &[&courses,&versions,&changes,&merged,&preps,&inbox])
+}
+
+fn move_preps()->Option<String> {
+    if !table("preps")? {return Some("0".to_string());}
+    batch("INSERT INTO prep_events(prep,action,data,at,source)
+     SELECT id,'student',json_object('from',a,'to',b),rr.at,src FROM preps,rr WHERE student=a;
+     UPDATE preps SET student=b,updated=rr.at FROM rr WHERE student=a")?;
+    let n=sql("SELECT changes()")?;
+    batch("INSERT INTO prep_events(prep,action,data,at,source)
+     SELECT 'profile:'||b,'student',json_object('from',a,'to',b,
+      'was',json_object('student',a,'instrument',x.instrument,'series',x.series,'level',x.level,'updated',x.updated),
+      'kept',json_object('student',b,'instrument',coalesce(y.instrument,x.instrument),'series',coalesce(y.series,x.series),
+      'level',coalesce(y.level,x.level),'updated',coalesce(y.updated,x.updated))),rr.at,src
+     FROM rr JOIN prep_profiles x ON x.student=a LEFT JOIN prep_profiles y ON y.student=b;
+     UPDATE OR IGNORE prep_profiles SET student=b FROM rr WHERE student=a;
+     DELETE FROM prep_profiles WHERE student=(SELECT a FROM rr)")?;
+    Some(n)
+}
+fn move_inbox()->Option<String> {
+    if !table("inbox_state")? {return Some("0".to_string());}
+    batch("DROP TABLE IF EXISTS temp.rr_media;
+     CREATE TEMP TABLE rr_media AS SELECT s.id,CASE WHEN s.students IS NULL OR s.students='[]' THEN i.students ELSE s.students END st,
+       s.sent_to dest FROM inbox_state s JOIN inbox_items i USING(id);
+     INSERT OR IGNORE INTO rr_lists SELECT st FROM rr_media UNION SELECT dest FROM rr_media;
+     INSERT INTO inbox_events(at,item,field,old,new,source,note)
+       SELECT at,id,'students',st,fresh,src,'改名 / 合并 '||a||'→'||b FROM rr_media JOIN rr_swap ON st=old,rr;
+     UPDATE inbox_state SET students=fresh,updated_at=rr.at FROM rr_media m JOIN rr_swap t ON m.st=t.old,rr
+       WHERE inbox_state.id=m.id")?;
+    let n=sql("SELECT changes()")?;
+    batch("INSERT INTO inbox_events(at,item,field,old,new,source,note)
+       SELECT at,id,'sentTo',dest,(SELECT json_group_array(value ORDER BY value) FROM json_each(fresh)),src,
+       '改名 / 合并 '||a||'→'||b FROM rr_media JOIN rr_swap ON dest=old,rr;
+     UPDATE inbox_state SET sent_to=(SELECT json_group_array(value ORDER BY value) FROM json_each(fresh)),updated_at=rr.at
+       FROM rr_media m JOIN rr_swap t ON m.dest=t.old,rr WHERE inbox_state.id=m.id;
+     INSERT INTO inbox_events(at,item,field,old,new,source,note)
+       SELECT rr.at,'missing:'||key,'key',json_quote(key),json_quote(substr(key,1,instr(key,'|'))||b),src,'改名 / 合并 '||a||'→'||b
+       FROM inbox_missing,rr WHERE substr(key,instr(key,'|')+1)=a;
+     INSERT OR IGNORE INTO inbox_missing(key,status,reason,at)
+       SELECT substr(key,1,instr(key,'|'))||b,status,reason,m.at FROM inbox_missing m,rr WHERE substr(key,instr(key,'|')+1)=a;
+     DELETE FROM inbox_missing WHERE substr(key,instr(key,'|')+1)=(SELECT a FROM rr);
+     DROP TABLE IF EXISTS temp.rr_arch;
+     CREATE TEMP TABLE rr_arch AS WITH current AS (SELECT * FROM archives WHERE id IN
+       (SELECT max(id) FROM archives WHERE action IN ('sent','import','undo') GROUP BY key) AND action!='undo')
+       SELECT c.*,substr(key,1,instr(key,'|'))||b fresh FROM current c,rr WHERE substr(key,instr(key,'|')+1)=a
+       AND NOT EXISTS(SELECT 1 FROM current y WHERE y.key=substr(c.key,1,instr(c.key,'|'))||b);
+     INSERT INTO archives(key,action,at,text,files,folder,before,after,origin,source,extra)
+       SELECT fresh,action,r.at,text,files,folder,before,after,origin,src,json_object('renamed_from',key) FROM rr_arch r,rr;
+     INSERT INTO archives(key,action,at,folder,origin,source,extra)
+       SELECT key,'undo',rr.at,folder,'rename',src,json_object('renamed_to',fresh) FROM rr_arch,rr")?;
+    Some(n)
+}

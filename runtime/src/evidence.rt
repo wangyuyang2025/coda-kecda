@@ -1,0 +1,339 @@
+#![dialect(Rust)]
+use super::{Reply,ok,scalar,error,query_name};
+
+pub fn handles(path:&str) -> bool {
+    matches!(path,"/v1/paper"|"/v1/paper/student"|"/v1/paper/image"|"/v1/paper/add"|
+        "/v1/paper/file"|"/v1/paper/restore"|"/v1/evidence"|"/v1/evidence/list"|
+        "/v1/evidence/file"|"/v1/evidence/sign"|"/v1/evidence/verify")
+}
+
+fn fail(code:u32,msg:&str) -> Reply {
+    Some((code,scalar("SELECT json_object('ok',json('false'),'error',?)",&[msg])?))
+}
+fn param(query:&str,name:&str) -> String {
+    query.split('&').filter_map(|p| p.split_once('=')).find(|p| p.0==name)
+        .and_then(|p| query_name(p.1)).unwrap_or_default()
+}
+fn valid_hex(s:&str,n:usize) -> bool {
+    s.len()==n && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn safe_name(name:&str) -> bool {
+    name.chars().count()<=160 && !name.chars().any(|c| c.is_control() || "\\/:*?\"<>|".contains(c))
+        && matches!(name.to_lowercase().rsplit_once('.'),Some((s,"jpeg"|"jpg"|"png"|"heic"|"pdf")) if !s.is_empty())
+}
+
+const PENDING:&str = "SELECT json_object(
+    'files',(SELECT json_group_array(name ORDER BY name) FROM paper_items WHERE state='pending'),
+    'students',(SELECT json_group_array(name ORDER BY rowid) FROM students WHERE in_roster=1),
+    'dropped',(SELECT json_group_array(name ORDER BY updated_at DESC,name) FROM paper_items WHERE state='dropped'))";
+
+fn student(name:&str) -> Reply {
+    if scalar("SELECT 1 FROM students WHERE name=?",&[name])?.is_empty() { return fail(400,"没有这个学生"); }
+    ok(scalar("SELECT json_object('files',json_group_array(name ORDER BY coalesce(date,''),name),
+        'items',json_group_array(json_patch(json_patch(json_object('file',name),
+        CASE WHEN date!='' THEN json_object('date',date,'remaining',remaining) ELSE '{}' END),
+        CASE WHEN result!='' THEN json_object('start',result) ELSE '{}' END) ORDER BY coalesce(date,''),name))
+        FROM paper_items WHERE student=? AND state='filed'",&[name])?)
+}
+
+fn raw(sha:&str) -> Reply {
+    if !valid_hex(sha,64) {return fail(400,"证据编号要是 64 位小写十六进制");}
+    let ext=scalar("SELECT ext FROM evidence WHERE sha256=?",&[sha])?;
+    if ext.is_empty() {return fail(404,"证据库里没有这份原件");}
+    let path=scalar("SELECT coalesce(ev_inspect(?,?),'missing')",&[sha,&ext])?;
+    if path=="missing" {return fail(404,"原件不见了");}
+    if path.is_empty() {return fail(409,"原件对不上");}
+    let mime=match ext.as_str() {
+        "jpg"=>"image/jpeg","png"=>"image/png","heic"=>"image/heic",
+        "json"=>"application/json","pdf"=>"application/pdf",_=>"application/octet-stream"
+    };
+    let data=scalar("SELECT evidence_get(?,?)",&[sha,&ext])?;
+    Some((200,format!("@bytes:{}:{}",mime,data)))
+}
+
+fn image(query:&str,sign:bool) -> Reply {
+    let f=param(query,"f");
+    if sign {
+        if f.is_empty() {return fail(400,"缺签字图名字");}
+        if !valid_hex(f.strip_suffix(".png").unwrap_or(""),32) {return fail(404,"找不到签字图片");}
+        let sha=scalar("SELECT sha256 FROM evidence_names WHERE kind='sign_crop' AND name=?",&[&f])?;
+        if sha.is_empty() {return fail(404,"找不到签字图片");}
+        return raw(&sha);
+    }
+    let w=param(query,"w");
+    if !safe_name(&f) {return fail(404,"找不到这张图");}
+    let sha=scalar("SELECT sha256 FROM paper_items WHERE name=?1 AND CASE ?2
+        WHEN '待归档' THEN state='pending' WHEN '不要的' THEN state='dropped'
+        ELSE state='filed' AND student=?2 AND EXISTS(SELECT 1 FROM students WHERE name=?2) END",&[&f,&w])?;
+    if sha.is_empty() {return fail(404,"找不到这张图");}
+    raw(&sha)
+}
+
+const VERIFY:&str="WITH files AS MATERIALIZED (
+    SELECT sha256,kind,original_name,ev_inspect(sha256,ext) p,
+        substr(sha256,1,2)||'/'||sha256||'.'||ext rel FROM evidence ORDER BY sha256),
+    bad AS (SELECT l.* FROM evidence_links l LEFT JOIN evidence e USING(sha256) WHERE e.sha256 IS NULL)
+    SELECT json_object('ok',count(*) FILTER(WHERE p!=''),
+        'missing',json_group_array(json_object('sha256',sha256,'kind',kind,'original_name',original_name)) FILTER(WHERE p IS NULL),
+        'mismatch',json_group_array(json_object('sha256',sha256,'kind',kind,'original_name',original_name)) FILTER(WHERE p=''),
+        'orphans',(SELECT json_group_array(value) FROM json_each(ev_paths()) WHERE value NOT IN (SELECT rel FROM files)),
+        'bad_links',(SELECT json_group_array(json_object('tx_id',tx_id,'sha256',sha256,'role',role)) FROM bad),
+        'problems',count(*) FILTER(WHERE p IS NULL OR p='')+(SELECT count(*) FROM bad),'tables',json('true')) FROM files";
+
+// Keep the chain bounded even when old move records are broken or cyclic.
+const CHAIN:&str="WITH RECURSIVE
+    selected AS (SELECT *,EXISTS(SELECT 1 FROM ledger v WHERE v.kind='void' AND v.target=l.id) voided
+        FROM ledger l WHERE CASE WHEN ?1!='' THEN id=?1 ELSE student=?2 AND date>=?3
+        AND kind IN ('opening','lesson','leave','noshow') END),
+    chain(tx,id,n,seen) AS (SELECT id,id,0,json_array(id) FROM selected UNION ALL
+        SELECT c.tx,m.mf,c.n+1,json_insert(c.seen,'$[#]',m.mf) FROM chain c JOIN moves m ON m.id=c.id
+        WHERE c.n<50 AND m.mf!='' AND m.mf NOT IN (SELECT value FROM json_each(c.seen))),
+    moves AS (SELECT id,CASE WHEN json_valid(raw) THEN raw->>'moved_from' END mf FROM ledger),
+    last AS (SELECT tx,id,max(n) n FROM chain GROUP BY tx),
+    origin AS (SELECT t.tx,t.id orig,CASE WHEN l.id IS NULL THEN '找不到原条（'||t.id||' 不在账本里）'
+        WHEN m.mf!='' THEN '找不到原条（改名链有环）' END problem,
+        CASE WHEN l.id GLOB 'sign-*' THEN CASE WHEN (CASE WHEN json_valid(l.raw) THEN l.raw->>'sheet' END)!=''
+          THEN '签课表入账的，但证据库里没有它的纸（老课达自己缺，见导入对照表）'
+          ELSE coalesce(CASE WHEN json_valid(l.raw) THEN l.raw->>'via' END,
+            CASE WHEN instr(l.note,'手机') THEN '手机' ELSE 'Mac' END)||' 记上课，没有纸' END
+        WHEN l.id GLOB 'paper-*' THEN '老课表起点，但证据库里没有那张照片（见导入对照表）'
+        WHEN l.id GLOB 'pkg-*' THEN '课包按周扣的，没有纸'
+        WHEN l.id GLOB 'restart-*' OR l.id GLOB 'restore-*' OR l.id GLOB 'redo-*' THEN '改起点 / 理账记的，没有纸'
+        WHEN l.kind='payment' THEN '缴费，没有纸' WHEN l.kind='void' THEN '撤销记录，没有纸'
+        WHEN l.source GLOB 'import*' THEN '老课达里记的（'||coalesce(nullif(trim(l.note),''),'没写备注')||'），没有纸'
+        WHEN l.source GLOB 'desktop:*' THEN '今天页 / 课程页 / 课时管理页记的，没有纸'
+        WHEN l.source GLOB 'phone:*' THEN '手机记的，没有纸' ELSE '命令行记的，没有纸' END reason
+        FROM last t LEFT JOIN ledger l ON l.id=t.id LEFT JOIN moves m ON m.id=t.id),
+    links AS (SELECT c.tx,c.n,k.*,e.original_name,e.kind,e.ext,
+        CASE WHEN json_valid(k.info) THEN k.info END details FROM chain c JOIN evidence_links k ON k.tx_id=c.id
+        LEFT JOIN evidence e ON e.sha256=k.sha256),
+    summary AS (SELECT s.*,o.orig,o.problem,
+        json(iif(s.voided,'true','false')) cancelled,
+        (SELECT json_object('date',details->>'date','remaining',details->>'remaining') FROM links
+         WHERE tx=s.id AND role='paper' AND json_type(details)='object' ORDER BY n DESC,id DESC LIMIT 1) paper,
+        CASE WHEN NOT EXISTS(SELECT 1 FROM links WHERE tx=s.id) THEN coalesce(o.problem,o.reason) END reason
+        FROM selected s JOIN origin o ON o.tx=s.id) ";
+
+const DETAIL:&str=", checked AS MATERIALIZED (SELECT links.*,
+    ev_inspect(sha256,ext) p,(SELECT CASE WHEN ev_inspect(e.sha256,e.ext)!=''
+    THEN b64decode(evidence_get(e.sha256,e.ext)) END FROM evidence_names a JOIN evidence e USING(sha256)
+    WHERE a.kind='sheet_template' AND a.name=links.sheet_id AND e.ext='json') tpl FROM links)
+    SELECT json_patch(json_object('tx',id,'student',student,'date',date,'time',time,'kind',kind,
+    'source_tx',nullif(orig,id),'voided',json(cancelled),'paper',json(paper),'none_reason',reason,
+    'items',(SELECT json_group_array(json_patch(json_object('kind',kind,'role',role,'sha256',sha256,
+      'path',nullif(p,''),'original_name',original_name,'sheet_id',sheet_id,'page',page,'row_id',row_id,
+      'week',CASE WHEN json_valid(tpl) THEN tpl->>'week' END,'via',tx_id),
+      json_patch(CASE WHEN details IS NOT NULL THEN json_object('info',json(details)) ELSE '{}' END,
+      CASE WHEN ext IS NULL THEN json_object('problem','证据库里没有这份原件')
+      WHEN p IS NULL THEN json_object('problem','原件不见了') WHEN p='' THEN json_object('problem','原件对不上')
+      ELSE '{}' END)) ORDER BY n,id) FROM checked)),
+    json_patch(CASE WHEN voided THEN json_object('voided_note','已撤销') ELSE '{}' END,
+    CASE WHEN problem IS NOT NULL THEN json_object('chain_problem',problem) ELSE '{}' END)) FROM summary";
+
+const LIST:&str="SELECT json_object('student',?2,'items',(SELECT json_group_array(json_patch(
+    json_object('tx',s.id,'date',date,'time',time,'kind',kind,'voided',json(cancelled),
+    'has_evidence',json(iif(EXISTS(SELECT 1 FROM links WHERE tx=s.id),'true','false')),
+    'kinds',(SELECT json_group_array(DISTINCT kind ORDER BY kind) FROM links WHERE tx=s.id AND kind IS NOT NULL),
+    'paper',json(paper),'none_reason',reason),CASE WHEN kind='opening' AND id GLOB 'paper-*' AND voided
+    THEN json_object('note','起点已换') ELSE '{}' END) ORDER BY date,sort_ts,seq) FROM summary s),
+    'unlinked_paper',(SELECT json_group_array(json_object('name',name,'sha256',sha256,'date',date,
+    'remaining',remaining,'state',state,'note','照片在，没挂流水（'||coalesce(nullif(result,''),'只存档')||'）')
+    ORDER BY date,name) FROM paper_items WHERE student=?2 AND sha256 NOT IN (SELECT sha256 FROM links)))";
+
+fn evidence(query:&str,list:bool) -> Reply {
+    let tx=param(query,"tx");
+    let name=param(query,"student");
+    let since=param(query,"since");
+    if list {
+        if name.trim().is_empty() {return fail(400,"请写学生名字");}
+        if !since.is_empty() && !date_ok(&since)? {return fail(400,"从哪天起要写有效日期");}
+        return ok(scalar(&format!("{}{}",CHAIN,LIST),&["",name.trim(),&since])?);
+    }
+    if tx.trim().is_empty() {return fail(400,"没有这条流水");}
+    let v=scalar(&format!("{}{}",CHAIN,DETAIL),&[tx.trim(),"",""])?;
+    if v.is_empty() {return fail(400,&format!("没有这条流水：{}",tx.trim()));}
+    ok(v)
+}
+
+fn date_ok(day:&str) -> Option<bool> {
+    Some(day.len()==10 && !day.starts_with("0000") && scalar("SELECT date(?1,'+0 days')=?1",&[day])?=="1")
+}
+fn event(name:&str,action:&str,detail:&str,source:&str) -> Option<String> {
+    scalar("INSERT INTO paper_events(name,action,detail,at,source)
+        VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%S+08:00','now','+8 hours'),?)",&[name,action,detail,source])
+}
+
+fn upload(body:&str,source:&str) -> Reply {
+    if scalar("SELECT json_type(?1,'$.filename')='text' AND instr(?1->>'filename',char(0))=0",&[body])? != "1" {
+        return fail(400,"文件名不对");
+    }
+    if scalar("SELECT json_type(?1,'$.data')='text' AND instr(?1->>'data',char(0))=0",&[body])? != "1" {
+        return fail(400,"照片没有传完整，请重拍");
+    }
+    let fname=match scalar("SELECT ?->>'filename'",&[body]) {
+        Some(v)=>v,None=>return fail(400,"文件名不对")
+    };
+    if fname.starts_with('.') || fname.contains('/') || fname.contains('\\') {return fail(400,"文件名不对");}
+    let lower=fname.to_lowercase();
+    let ext=match lower.rsplit_once('.') {
+        Some((_,"jpg"|"jpeg"))=>"jpg",Some((_,"png"))=>"png",Some((_,"heic"))=>"heic",_=>return fail(400,"请上传照片")
+    };
+    let header=scalar("SELECT ev_header(?->>'data')",&[body])?;
+    let (size,magic)=match header.split_once(':') {Some(v)=>v,None=>return fail(400,"照片没有传完整，请重拍")};
+    let n=size.parse::<usize>().ok()?;
+    if n<=1000 || n>30*1024*1024 {return fail(400,"照片太小或超过 30MB");}
+    let valid=match ext {
+        "jpg"=>magic.starts_with("ffd8ff"),"png"=>magic.starts_with("89504e470d0a1a0a"),
+        _=>magic.get(8..16)==Some("66747970") && matches!(magic.get(16..),
+          Some("68656963"|"68656978"|"68657663"|"68657678"|"6d696631"|"6d736631"|"6865696d"|"68656973"))
+    };
+    if !valid {return fail(400,"照片内容和扩展名对不上，没有保存");}
+    scalar("SELECT ev_prepare()",&[])?;
+    let sha=scalar("SELECT evidence_put(?->>'data',?)",&[body,ext])?;
+    if !valid_hex(&sha,64) {return fail(409,"原件对不上");}
+    let prior=scalar("SELECT json_object('file',name) FROM paper_items WHERE sha256=? AND state='pending'",&[&sha])?;
+    if !prior.is_empty(){return ok(prior);}
+    let stem=fname.rsplit_once('.')?.0.chars().take(115).map(|c| if c.is_control() || ":*?\"<>|".contains(c) {'_'} else {c}).collect::<String>();
+    let stamp=scalar("SELECT strftime('%Y%m%d_%H%M%S_','now','+8 hours')",&[])?;
+    let suffix=fname.rsplit_once('.')?.1;
+    let mut name=format!("{}{}.{}",stamp,stem,suffix);
+    let mut i=1;
+    while scalar("SELECT 1 FROM paper_items WHERE name=?",&[&name])?=="1" {
+        name=format!("{}{}_{}.{}",stamp,stem,i,suffix);
+        i+=1;
+    }
+    scalar("INSERT INTO evidence(sha256,kind,ext,size,original_name,added_at,source)
+      VALUES(?,'paper',?,?,?,strftime('%Y-%m-%dT%H:%M:%S+08:00','now','+8 hours'),?) ON CONFLICT(sha256) DO NOTHING",
+      &[&sha,ext,size,&fname,source])?;
+    scalar("INSERT INTO paper_items(name,sha256,state,updated_at,seq)
+      VALUES(?,?,'pending',strftime('%Y-%m-%dT%H:%M:%S+08:00','now','+8 hours'),1)",&[&name,&sha])?;
+    event(&name,"phone",&scalar("SELECT json_object('filename',?)",&[&fname])?,source)?;
+    ok(scalar("SELECT json_object('file',?)",&[&name])?)
+}
+
+fn complete(name:&str,result:&str) -> Reply {
+    ok(scalar("SELECT json_set(?,'$.result',?,'$.moved',?)",&[&scalar(PENDING,&[])?,result,name])?)
+}
+
+fn file(body:&str,source:&str,restore:bool) -> Reply {
+    let name=scalar("SELECT CASE WHEN json_type(?1,'$.file')='text' THEN ?1->>'file' END",&[body]).unwrap_or_default();
+    if !safe_name(&name) {return fail(404,"找不到这张图");}
+    let state=scalar("SELECT state FROM paper_items WHERE name=?",&[&name])?;
+    if state!=if restore {"dropped"} else {"pending"} {
+        return match state.as_str() {
+            "filed"=>{
+                let info=scalar("SELECT '这张图已经归档到「'||student||'」名下了'||
+                    CASE WHEN date IS NOT NULL AND remaining IS NOT NULL THEN '（'||date||'，余 '||remaining||' 节）' ELSE '' END
+                    FROM paper_items WHERE name=?",&[&name])?;
+                fail(409,&format!("{}{}",info,if restore {"，要撤请先撤销归档"} else {"，不用再归档"}))
+            },
+            "pending"=>fail(409,"这张图本来就在待归档里"),
+            "dropped"=>fail(409,"这张图已经放进「不要的」了"),
+            _=>fail(404,"找不到这张图")
+        };
+    }
+    let who=scalar("SELECT CASE WHEN json_type(?1,'$.student')='text' AND instr(?1->>'student',char(0))=0 THEN ?1->>'student' END",&[body]).unwrap_or_default();
+    if restore || who=="不要的" {
+        let (next,action,result)=if restore {("pending","restore","已放回待归档")} else {("dropped","drop","已放进“不要的”")};
+        scalar("UPDATE paper_items SET state=?,updated_at=strftime('%Y-%m-%dT%H:%M:%S+08:00','now','+8 hours'),seq=seq+1 WHERE name=?",&[next,&name])?;
+        event(&name,action,"{}",source)?;
+        return complete(&name,result);
+    }
+    let student=who.trim();
+    if student.is_empty() {return fail(400,"请选一个学生");}
+    let fresh=scalar("SELECT 1 FROM students WHERE name=?",&[student])?.is_empty();
+    if fresh {
+        if scalar("SELECT ?->>'create'",&[body])? != "1" {return fail(400,"名单里没有这个学生");}
+        if student.chars().count()>12 || student.chars().all(|c|c.is_numeric()) ||
+           student.chars().any(|c| c.is_control() || c.is_whitespace() || "、,，/|\\".contains(c)) {
+            return fail(400,"新名字最长 12 个字，不能有空格、逗号、顿号、斜杠，也不能只是数字");
+        }
+    }
+    let day=scalar("SELECT ?->>'date'",&[body]).unwrap_or_default();
+    if !date_ok(&day)? {return fail(400,"请填最后一次上课的日期");}
+    if scalar("SELECT ?>date('now','+8 hours')",&[&day])?=="1" {return fail(400,"起点不能是以后的日期");}
+    let left=scalar("SELECT ?1->>'remaining' WHERE json_type(?1,'$.remaining')='integer' AND (?1->>'remaining') BETWEEN -500 AND 500",&[body])?;
+    if left.is_empty() {return fail(400,"请填那时剩几节课（整数，欠课填负数）");}
+    if fresh {scalar("INSERT INTO students(name,source) VALUES(?,?)",&[student,source])?;}
+    let previous=scalar("SELECT id FROM ledger l WHERE student=? AND kind='opening'
+        AND NOT EXISTS(SELECT 1 FROM ledger v WHERE v.kind='void' AND v.target=l.id)
+        ORDER BY date DESC,seq DESC LIMIT 1",&[student])?;
+    let mut tx=String::new();
+    let result=if !previous.is_empty() && !previous.starts_with("paper-") {
+        "已有手动登记的起始余额，这张只存档".to_string()
+    } else if scalar("SELECT date>=? FROM ledger WHERE id=?",&[&day,&previous])?=="1" {
+        "已有更晚的老课表起点，这张只存档".to_string()
+    } else {
+        if !previous.is_empty() {
+            scalar("INSERT INTO ledger(id,student,kind,date,delta,target,note,created_at,sort_ts,source)
+                SELECT 'tx-'||lower(hex(randomblob(6))),student,'void',date,-delta,id,'换成更晚的老课表（'||?||'）',
+                strftime('%Y-%m-%dT%H:%M:%S+08:00','now','+8 hours'),strftime('%Y-%m-%dT%H:%M:%S.000000','now'),?
+                FROM ledger WHERE id=?",&[&day,source,&previous])?;
+        }
+        tx=scalar("WITH x AS (SELECT 'paper-'||substr(ev_sha1(?||'|'||?||'|'||?),1,12) t)
+            SELECT CASE WHEN EXISTS(SELECT 1 FROM ledger WHERE id=t) THEN t||'-'||lower(hex(randomblob(3))) ELSE t END FROM x",
+            &[student,&name,&day])?;
+        scalar("INSERT INTO ledger(id,student,kind,date,delta,note,created_at,sort_ts,source)
+            VALUES(?1,?2,'opening',?3,?4,'老课表 '||?3||' 最后一次上课后',strftime('%Y-%m-%dT%H:%M:%S+08:00','now','+8 hours'),
+            strftime('%Y-%m-%dT%H:%M:%S.000000','now'),?5)",&[&tx,student,&day,&left,source])?;
+        scalar("INSERT INTO evidence_links(tx_id,sha256,role,info,at,source)
+            SELECT ?,sha256,'paper',json_object('date',?,'remaining',cast(? as integer)),
+            strftime('%Y-%m-%dT%H:%M:%S+08:00','now','+8 hours'),? FROM paper_items WHERE name=?",
+            &[&tx,&day,&left,source,&name])?;
+        format!("已作为起点：剩 {} 节",left)
+    };
+    scalar("UPDATE paper_items SET state='filed',student=?,date=?,remaining=?,result=?,
+        updated_at=strftime('%Y-%m-%dT%H:%M:%S+08:00','now','+8 hours'),seq=seq+1 WHERE name=?",
+        &[student,&day,&left,&result,&name])?;
+    let detail=scalar("SELECT json_object('student',?,'date',?,'remaining',cast(? as integer),'result',?,'tx',nullif(?,''))",
+        &[student,&day,&left,&result,&tx])?;
+    event(&name,"file",&detail,source)?;
+    scalar("UPDATE students SET paused_since=? WHERE name=? AND (?->>'paused')=1",&[&day,student,body])?;
+    complete(&name,&result)
+}
+
+fn dispatch(path:&str,query:&str,body:&str,key:&str,write:bool) -> Reply {
+    let source=scalar("SELECT CASE role WHEN 'view' THEN 'view' WHEN 'desktop' THEN 'desktop:'||no ELSE 'phone:'||no END
+        FROM phones WHERE key_hash=sha256(?) AND revoked_at IS NULL AND role IN ('view','desktop','admin','full')",&[key])?;
+    if source.is_empty() {return fail(401,"设备未配对");}
+    if write {
+        if source=="view" {return fail(403,"这台设备只能看");}
+        if body.bytes().any(|v|v<32) || scalar("SELECT CASE WHEN json_valid(?1) THEN json_type(?1) END",&[body])? != "object" {
+            return fail(400,"请求无效");
+        }
+    }
+    match path {
+        "/v1/paper"=>ok(scalar(PENDING,&[])?),
+        "/v1/paper/student"=>student(&param(query,"name")),
+        "/v1/paper/image"=>image(query,false),
+        "/v1/paper/add"=>upload(body,&source),
+        "/v1/paper/file"=>file(body,&source,false),
+        "/v1/paper/restore"=>file(body,&source,true),
+        "/v1/evidence"=>evidence(query,false),
+        "/v1/evidence/list"=>evidence(query,true),
+        "/v1/evidence/file"=>raw(&param(query,"sha")),
+        "/v1/evidence/sign"=>image(query,true),
+        "/v1/evidence/verify"=>ok(scalar(VERIFY,&[])?),
+        _=>fail(404,"没有这个接口")
+    }
+}
+
+pub fn route(method:&str,path:&str,query:&str,body:&str,key:&str) -> Reply {
+    let write=matches!(path,"/v1/paper/file"|"/v1/paper/restore"|"/v1/paper/add");
+    if method!=if write {"POST"} else {"GET"} {return Some(error(405,"方法不对"));}
+    // Preserve escaped content. Only JSON whitespace outside strings may be flattened.
+    let normalized;
+    let text=if body.bytes().any(|b|b<32) {
+        let mut quoted=false;
+        let mut escaped=false;
+        for b in body.bytes() {
+            if b<32 && (quoted || !matches!(b,b'\n'|b'\r'|b'\t')) {return fail(400,"请求无效");}
+            if !escaped && b==b'"' {quoted=!quoted;}
+            escaped=!escaped && b==b'\\';
+        }
+        normalized=body.replace(['\n','\r','\t']," ");
+        normalized.as_str()
+    } else {body};
+    if scalar(if write {"BEGIN IMMEDIATE"} else {"BEGIN"},&[]).is_none() {return Some(error(409,"账本忙，请重试"));}
+    super::finish(dispatch(path,query,text,key,write))
+}

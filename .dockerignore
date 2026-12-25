@@ -1,0 +1,11 @@
+**
+!web/
+!web/**
+!runtime/
+!runtime/**
+!deploy/
+!deploy/*.py
+**/__pycache__/
+**/.DS_Store
+**/*.db*
+**/*.key

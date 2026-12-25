@@ -1,0 +1,451 @@
+#![dialect(Rust)]
+use super::{batch,Reply,bad,ok,scalar,error,query_name,schedule};
+fn get(sql:&str)->Option<String>{scalar(sql,&[])}
+fn read(path:&str)->bool{
+    matches!(path,"/v1/marks"|"/v1/inbox"|"/v1/inbox/file"|"/v1/inbox/path"|"/v1/inbox/archive"|"/v1/inbox/need-transcript"|"/v1/camera"|"/v1/camera/file")
+}
+pub fn handles(path:&str)->bool{
+    read(path)||matches!(path,"/v1/marks/save"|"/v1/inbox/upload"|"/v1/inbox/transcript"|"/v1/inbox/status"|"/v1/inbox/reassign"|"/v1/inbox/missing"|"/v1/inbox/edit"|"/v1/inbox/card"|"/v1/inbox/sent"|"/v1/inbox/unsend"|"/v1/inbox/tool"|"/v1/camera/scan"|"/v1/camera/import")
+}
+pub fn route(method:&str,path:&str,query:&str,body:&str,key:&str)->Reply{
+    if method!=if read(path){"GET"}else{"POST"}{return Some(error(405,"方法不对"));}
+    get(if read(path){"BEGIN"}else{"BEGIN IMMEDIATE"})?;
+    let reply=inside(path,query,body,key);
+    let mut success=false;
+    if let Some((200,_))=&reply{success=get("COMMIT").is_some();}
+    if !success{get("ROLLBACK")?;}
+    scalar("SELECT inc_finish(?)",&[if success{"1"}else{"0"}])?;
+    if !success {if let Some((200,_))=&reply{return None;}}
+    reply
+}
+fn inside(path:&str,query:&str,body:&str,key:&str)->Reply{
+    let role=scalar("SELECT role FROM phones WHERE key_hash=sha256(?) AND revoked_at IS NULL",&[key])?;
+    if role.is_empty(){return Some(error(401,"设备未配对"));}
+    if role!="desktop" && (path.starts_with("/v1/camera")||matches!(path,"/v1/inbox/path"|"/v1/inbox/archive"|"/v1/inbox/tool"|"/v1/inbox/transcript"|"/v1/inbox/need-transcript")){return Some(error(403,"需桌面权限"));}
+    if role=="view" && !matches!(path,"/v1/marks"|"/v1/inbox"|"/v1/inbox/file"){return Some(error(403,"只读设备"));}
+    let mut input=String::from("{}");
+    if read(path){
+        if !query.is_empty(){for pair in query.split('&'){
+            let (name,raw)=pair.split_once('=')?;
+            if !matches!(name,"id"|"key"|"card"|"edited"|"preview"|"volume"|"path"|"since"|"student"|"status"){return bad("不认识的参数");}
+            let value=match query_name(raw){Some(v)=>v,None=>return bad("参数无效")};
+            input=scalar("SELECT json_set(?,'$.'||?,?)",&[&input,name,&value])?;
+        }}
+    }else{
+        if scalar("SELECT json_valid(?)",&[body])?!="1"{return bad("需要 JSON 对象");}
+        input=body.to_string();
+    }
+    batch("CREATE TEMP TABLE IF NOT EXISTS inc_params(b,src,at,today); DELETE FROM inc_params;
+    CREATE TEMP VIEW IF NOT EXISTS ip AS SELECT *,b->>'key' k,b->>'id' ident,b->>'volume' vol,substr(b->>'key',12) person,substr(b->>'key',1,10) day FROM inc_params;
+    CREATE TEMP VIEW IF NOT EXISTS ii AS SELECT i.id,i.kind,i.shot_at dt,i.size,i.device,i.note_id,coalesce(s.students,i.students) names,coalesce(s.sha256,i.sha256) sha,coalesce(s.text,i.text,'') txt,coalesce(s.status,'新') status,coalesce(s.sent_to,'[]') dest,s.edit,s.auto FROM inbox_items i LEFT JOIN inbox_state s USING(id);
+    CREATE TEMP VIEW IF NOT EXISTS active_archive AS SELECT * FROM archives WHERE id IN(SELECT max(id) FROM archives GROUP BY key) AND action IN ('sent','import')")?;
+    scalar("INSERT INTO inc_params SELECT ?,CASE role WHEN 'desktop' THEN 'desktop:' ELSE 'phone:' END||no,strftime('%Y-%m-%dT%H:%M:%S+08:00','now','+8 hours'),date('now','+8 hours') FROM phones WHERE key_hash=sha256(?) AND revoked_at IS NULL",&[&input,key])?;
+    let fields=match path{
+        "/v1/inbox"=>"student status since",
+        "/v1/marks"=>"since",
+        "/v1/marks/save"=>"id students course week start end remove by",
+        "/v1/inbox/file"=>"id card edited preview",
+        "/v1/inbox/path"=>"id card edited",
+        "/v1/inbox/status"=>"ids status",
+        "/v1/inbox/reassign"=>"ids student students",
+        "/v1/inbox/transcript"=>"id text",
+        "/v1/inbox/missing"=>"key status reason clear",
+        "/v1/inbox/sent"=>"key text",
+        "/v1/inbox/archive"|"/v1/inbox/unsend"=>"key",
+        "/v1/inbox/card"=>"key image",
+        "/v1/inbox/edit"=>"id rotate start end",
+        "/v1/inbox/upload"=>"upload headers",
+        "/v1/camera/file"=>"volume path",
+        "/v1/camera/import"=>"volume items",
+        "/v1/camera/scan"=>"volume offset",
+        _=>"",
+    };
+    if scalar("SELECT json_type(b)='object' AND NOT EXISTS(SELECT 1 FROM json_each(b) WHERE instr(' '||?||' ',' '||key||' ')=0 OR instr(key,' ')>0) AND NOT EXISTS(SELECT 1 FROM json_each(b) GROUP BY key HAVING count(*)>1) FROM ip",&[fields])?!="1"{return bad("不认识的参数");}
+    if get("SELECT json_type(b,'$.clear') IS NOT NULL AND json_type(b,'$.clear') NOT IN('true','false','null') FROM ip")?=="1"{return bad("清除开关不对");}
+    if fields.starts_with("key") && get("SELECT json_type(b,'$.key')='text' AND length(k)<=60 AND substr(k,11,1)='|' AND date(day)=day AND trim(person)<>'' AND instr(person,'..')=0 AND instr(person,'/')=0 AND instr(person,'|')=0 AND instr(k,char(0))=0 FROM ip")?!="1"{return bad("请检查日期和学生");}
+    if get("SELECT coalesce(date(b->>'since')=b->>'since',json_type(b,'$.since') IS NULL) FROM ip")?!="1"{return bad("日期不对");}
+    match path{
+        "/v1/marks"|"/v1/marks/save"=>marks(read(path)),
+        "/v1/inbox"=>listing(""),
+        "/v1/inbox/status"|"/v1/inbox/reassign"=>assign(path.ends_with("status")),
+        "/v1/inbox/missing"=>missing(),
+        "/v1/inbox/transcript"|"/v1/inbox/need-transcript"=>transcribe(read(path)),
+        "/v1/inbox/upload"=>upload(),
+        "/v1/inbox/file"|"/v1/inbox/path"|"/v1/inbox/card"|"/v1/inbox/edit"|"/v1/inbox/tool"=>media(path),
+        "/v1/inbox/sent"|"/v1/inbox/unsend"|"/v1/inbox/archive"=>archive(path),
+        _=>camera(path),
+    }
+}
+
+fn normalize_people(names:&str)->Option<String>{
+    batch("CREATE TEMP TABLE IF NOT EXISTS inc_alias(old PRIMARY KEY,new); DELETE FROM inc_alias;
+        INSERT OR REPLACE INTO inc_alias SELECT raw->>'from_student',student FROM ledger
+         WHERE CASE WHEN json_valid(raw) THEN json_type(raw,'$.from_student')='text' AND raw->>'from_student'<>student ELSE 0 END ORDER BY seq")?;
+    if get("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='note_aliases'")?=="1"{
+        get("INSERT OR IGNORE INTO inc_alias SELECT substr(a.source_key,instr(a.source_key,'|')+1),n.student FROM note_aliases a JOIN notes n ON n.id=a.note_id ORDER BY a.rowid")?;
+    }
+    scalar("WITH RECURSIVE names(i,n) AS (SELECT key,value FROM json_each(?1) UNION SELECT i,new FROM names JOIN inc_alias ON old=n WHERE n NOT IN (SELECT name FROM students))
+       SELECT json_group_array(coalesce((SELECT n FROM names WHERE i=j.key AND n IN(SELECT name FROM students)),j.value) ORDER BY j.key) FROM json_each(?1) j",&[names])
+}
+
+fn marks(list:bool)->Reply{
+    get("CREATE TEMP VIEW IF NOT EXISTS inc_marks AS SELECT id,date,start,removed,json_object('id',id,'students',json(students),'course',coalesce(course,''),'week',coalesce(week,''),'date',date,'start',start,'end',coalesce(end,''),'by',by,'at',at) obj FROM marks")?;
+    if list {return ok(get("SELECT json_group_array(json(obj) ORDER BY start) FROM inc_marks,ip WHERE NOT removed AND date>=coalesce(b->>'since','')")?);}
+    if get("SELECT length(ident) BETWEEN 8 AND 64 AND ident NOT GLOB '*[^a-zA-Z0-9-]*' FROM ip")?!="1"{return bad("打点编号不对");}
+    if get("SELECT json_type(b,'$.remove')='true' FROM ip")?=="1"{
+        batch("INSERT INTO mark_events(mark,action,at,source) SELECT ident,'remove',at,src FROM ip WHERE EXISTS(SELECT 1 FROM marks WHERE id=ident AND NOT removed);
+        UPDATE marks SET removed=1,updated_at=(SELECT at FROM ip) WHERE id=(SELECT ident FROM ip) AND NOT removed")?;
+        return ok(String::from("{\"ok\":true}"));
+    }
+    if get("SELECT json_type(b,'$.students') FROM ip")?!="array"{return bad("打点要有学生");}
+    let names=normalize_people(&get("SELECT b->>'students' FROM ip")?)?;
+    scalar("UPDATE inc_params SET b=json_set(b,'$.students',json(?))",&[&names])?;
+    if get("SELECT json_type(b,'$.students')='array' AND json_array_length(b,'$.students') BETWEEN 1 AND 20 AND NOT EXISTS(SELECT 1 FROM json_each(b,'$.students') WHERE type<>'text' OR value NOT IN(SELECT name FROM students WHERE in_roster=1)) FROM ip")?!="1"{return bad("请检查名单");}
+    batch("CREATE TEMP VIEW IF NOT EXISTS inc_mark AS SELECT ident id,b->>'students' students,substr(coalesce(b->>'course',''),1,40) course,substr(coalesce(b->>'week',''),1,10) week,substr(b->>'start',1,10) date,substr(b->>'start',1,19) start,coalesce(nullif(substr(b->>'end',1,19),''),(SELECT end FROM marks WHERE id=ident AND NOT removed),'') end,CASE b->>'by' WHEN '手机' THEN '手机' ELSE 'Mac' END by,coalesce((SELECT at FROM marks WHERE id=ident AND NOT removed),at) at,at updated_at,coalesce((SELECT CASE removed WHEN 1 THEN 'revive' ELSE 'update' END FROM marks WHERE id=ident),'add') action FROM ip")?;
+    if get("SELECT length(start) IN (16,19) AND substr(start,11,1)='T' AND datetime(start) IS NOT NULL AND (end='' OR (datetime(end)>=datetime(start) AND length(end) IN (16,19) AND substr(end,11,1)='T')) FROM inc_mark")?!="1"{return bad("打点时间无效");}
+    let action=get("SELECT action FROM inc_mark")?;
+    get("INSERT INTO marks(id,students,course,week,date,start,end,by,at,updated_at) SELECT id,students,course,week,date,start,end,by,at,updated_at FROM inc_mark WHERE true ON CONFLICT(id) DO UPDATE SET students=excluded.students,course=excluded.course,week=excluded.week,date=excluded.date,start=excluded.start,end=excluded.end,by=excluded.by,at=excluded.at,updated_at=excluded.updated_at,removed=0 WHERE removed OR (json(students),course,week,start,end,by) IS NOT (json(excluded.students),excluded.course,excluded.week,excluded.start,excluded.end,excluded.by)")?;
+    scalar("INSERT INTO mark_events(mark,action,data,at,source) SELECT id,?,obj,at,src FROM inc_marks,ip WHERE id=ident AND changes()>0",&[&action])?;
+    ok(get("SELECT json_object('ok',json('true'),'mark',json(obj)) FROM inc_marks,ip WHERE id=ident")?)
+}
+
+fn calendar()->Option<()>{
+    schedule::ready()?;
+    batch("DELETE FROM weeks;
+    INSERT OR IGNORE INTO weeks SELECT date(d,'-6 days','weekday 1') FROM (
+      SELECT today d FROM ip UNION SELECT date(today,'-7 days') FROM ip
+      UNION SELECT substr(dt,1,10) FROM ii UNION SELECT date FROM notes WHERE source_key LIKE 'inbox:%'
+      UNION SELECT day FROM ip WHERE k IS NOT NULL) WHERE date(d) IS NOT NULL;
+    CREATE TEMP VIEW IF NOT EXISTS inc_pairs AS SELECT substr(dt,1,10) d,j.value n FROM ii,json_each(names) j
+      UNION SELECT date,student FROM notes WHERE source_key LIKE 'inbox:%' AND text<>'';
+    CREATE TEMP VIEW IF NOT EXISTS inc_classes AS SELECT s.*,j.value student,
+       json_group_array(DISTINCT col.value ORDER BY col.value) teachers
+       FROM slots s,json_each(s.students) j,json_each(json_array(coalesce(s.teacher,'blue'),s.dual->>'left',s.dual->>'right',
+       CASE WHEN s.dual->>'left'='both' AND s.dual->>'right'='both' THEN 'red' END,
+       CASE WHEN s.dual->>'left'='both' AND s.dual->>'right'='both' THEN 'blue' END)) col
+       WHERE col.value<>'both' GROUP BY s.date,s.course,j.value;
+    CREATE TEMP VIEW IF NOT EXISTS inc_live AS SELECT * FROM ledger l WHERE NOT EXISTS(SELECT 1 FROM ledger v WHERE v.kind='void' AND v.target=l.id);
+    CREATE TEMP VIEW IF NOT EXISTS inc_mates AS WITH groups0 AS (
+       SELECT ii.id item,c.date,c.course,c.students,count(*) OVER (PARTITION BY ii.id) n,
+       datetime(ii.dt) BETWEEN datetime(c.date||' '||c.start,'-20 minutes') AND datetime(c.date||' '||c.end,'+20 minutes') nearby
+       FROM ii JOIN slots c ON c.date=substr(ii.dt,1,10)
+       WHERE json_array_length(c.students)>1 AND EXISTS(SELECT 1 FROM json_each(c.students) WHERE value IN (SELECT value FROM json_each(ii.names))))
+       SELECT item,json_group_array(DISTINCT j.value) classmates FROM groups0 g,json_each(g.students) j
+       WHERE (n=1 OR nearby) AND (NOT EXISTS(SELECT 1 FROM inc_live WHERE student=j.value AND date=g.date AND kind='leave')
+       OR EXISTS(SELECT 1 FROM inc_live WHERE student=j.value AND date=g.date AND kind IN ('lesson','noshow')))
+       GROUP BY item HAVING count(DISTINCT j.value)>1")
+}
+
+fn listing(extra:&str)->Reply{
+    if !extra.is_empty(){get("UPDATE inc_params SET b='{}'")?;}
+    if get("SELECT b->>'status' IS NULL OR b->>'status' IN ('新','待剪辑','已发家长','已处理','预删除','已移除') FROM ip")?!="1"{return bad("状态不对");}
+    calendar()?;
+    let payload=get("WITH items AS (
+        SELECT ii.*,m.ext,inc_media(sha,m.ext) original,coalesce(t.classmates,'[]') mates,
+        CASE WHEN inc_media(ii.edit->>'sha',em.ext) IS NOT NULL THEN json_remove(ii.edit,'$.sha','$.file') END preview
+        FROM ii LEFT JOIN inc_mates t ON t.item=ii.id LEFT JOIN media m ON m.sha256=sha LEFT JOIN media em ON em.sha256=ii.edit->>'sha'
+    ),absent AS (
+        SELECT c.* FROM inc_classes c,ip LEFT JOIN students s ON s.name=c.student
+        WHERE c.date>=date(today,'-13 days','weekday 1') AND c.date||'T'||c.start<=at
+        AND (s.paused_since IS NULL OR s.paused_since>c.date)
+        AND NOT EXISTS(SELECT 1 FROM inc_live l WHERE l.student=c.student AND l.date=c.date AND l.kind='leave')
+        AND NOT EXISTS(SELECT 1 FROM items i WHERE substr(i.dt,1,10)=c.date AND
+           (c.student IN(SELECT value FROM json_each(i.names)) OR c.student IN(SELECT value FROM json_each(i.mates))))
+        AND NOT EXISTS(SELECT 1 FROM notes n WHERE n.student=c.student AND n.date=c.date AND n.source_key LIKE 'inbox:%' AND n.text<>'')
+        AND c.date||'|'||c.student NOT IN(SELECT key FROM active_archive UNION SELECT key FROM inbox_missing)
+    )
+    SELECT json_object(
+      'items',(SELECT json_group_array(json_patch(json_object('id',i.id,'date',dt,'kind',kind,'students',json(names),'size',size,
+        'text',txt,'device',device,'status',status,'auto',json(auto),'sentTo',json(dest),'edit',json(preview),'classmates',json(mates)),
+        CASE WHEN original IS NULL THEN json_object('missing_file',json('true')) ELSE '{}' END) ORDER BY dt DESC,i.id DESC)
+        FROM items i WHERE (b->>'student' IS NULL OR b->>'student' IN(SELECT value FROM json_each(names)))
+        AND (b->>'status' IS NULL OR status=b->>'status') AND dt>=coalesce(b->>'since','')),
+      'statuses',json_array('新','待剪辑','已发家长','已处理','预删除','已移除'),
+      'lessons',(SELECT json_group_object(d||'|'||n,coalesce((SELECT group_concat(start||'–'||end,'、' ORDER BY start) FROM inc_classes WHERE date=d AND student=n),'')) FROM inc_pairs),
+      'lessonTeachers',(SELECT json_group_object(d||'|'||n,json((SELECT json_group_array(DISTINCT value ORDER BY value) FROM inc_classes,json_each(teachers) WHERE date=d AND student=n))) FROM inc_pairs),
+      'archives',(SELECT json_group_object(key,json_object('at',at,'files',coalesce(json_array_length(files),0))) FROM active_archive),
+      'texts',(SELECT json_group_object(date||'|'||student,text) FROM notes WHERE source_key LIKE 'inbox:%' AND text<>''),
+      'missingDone',(SELECT json_group_object(key,json_object('status',status,'reason',reason,'at',at)) FROM inbox_missing),
+      'missing',(SELECT json_group_array(json_object('student',student,'date',date,'day',a.day,'time',start||'–'||end,'teachers',json(teachers),
+      'ongoing',json(CASE WHEN date||'T'||end>at THEN 'true' ELSE 'false' END)) ORDER BY date DESC,start DESC,student DESC) FROM absent a)) FROM ip")?;
+    if extra.is_empty(){return ok(payload);}
+    ok(scalar("SELECT json_patch(?,?)",&[&payload,extra])?)
+}
+
+fn assign(status:bool)->Reply{
+    if get("SELECT json_type(b,'$.ids')='array' AND json_array_length(b,'$.ids') BETWEEN 1 AND 500 AND NOT EXISTS(
+        SELECT 1 FROM json_each(b,'$.ids') WHERE type<>'text' OR value NOT IN(SELECT id FROM inbox_items)) FROM ip")?!="1"{return bad("请检查收件编号");}
+    let (field,value)=if status{
+        if get("SELECT b->>'status' IN ('新','待剪辑','已发家长','已处理','预删除','已移除') FROM ip")?!="1"{return bad("请选择有效状态");}
+        ("status",get("SELECT b->>'status' FROM ip")?)
+    }else{
+        let names=get("SELECT coalesce(b->>'students',json_array(b->>'student')) FROM ip")?;
+        if scalar("SELECT CASE WHEN json_valid(?1) THEN json_type(?1)='array' AND count(*) BETWEEN 1 AND 30 AND count(*)=count(DISTINCT trim(value)) AND min(type='text' AND trim(value) IN(SELECT name FROM students WHERE in_roster)) ELSE 0 END FROM json_each(CASE WHEN json_valid(?1) THEN ?1 ELSE '[]' END)",&[&names])?!="1"{return bad("名单里没有这名学生或名字重复");}
+        ("students",scalar("SELECT json_group_array(trim(value)) FROM json_each(?)",&[&names])?)
+    };
+    get("INSERT OR IGNORE INTO inbox_state(id) SELECT value FROM ip,json_each(b,'$.ids')")?;
+    scalar("INSERT INTO inbox_events(at,item,field,old,new,source,note)
+       SELECT at,id,?1,CASE ?1 WHEN 'status' THEN status ELSE names END,?2,src,'' FROM ii,ip
+       WHERE id IN(SELECT value FROM json_each(b,'$.ids')) AND CASE ?1 WHEN 'status' THEN status ELSE json(names) END<>?2",&[field,&value])?;
+    let extra=get("SELECT json_object('changed',changes())")?;
+    scalar("UPDATE inbox_state SET status=CASE WHEN ?1='status' THEN ?2 ELSE status END,students=CASE WHEN ?1='students' THEN ?2 ELSE students END,updated_at=(SELECT at FROM ip) WHERE id IN(SELECT item FROM inbox_events ORDER BY id DESC LIMIT changes())",&[field,&value])?;
+    listing(&extra)
+}
+
+fn missing()->Reply{
+    let old=get("SELECT json_object('status',status,'reason',reason) FROM inbox_missing,ip WHERE key=k")?;
+    let remove=get("SELECT json_type(b,'$.clear')='true' FROM ip")?=="1";
+    let new=if remove{String::new()}else{
+        if get("SELECT length(trim(b->>'status'))>0 FROM ip")?!="1"{return bad("请选一个状态");}
+        get("SELECT json_object('status',substr(trim(b->>'status'),1,20),'reason',substr(trim(coalesce(b->>'reason','')),1,200)) FROM ip")?
+    };
+    if old==new{return listing("{\"changed\":false}");}
+    if remove{get("DELETE FROM inbox_missing WHERE key=(SELECT k FROM ip)")?;}
+    else{scalar("INSERT OR REPLACE INTO inbox_missing SELECT k,?1->>'status',?1->>'reason',at FROM ip",&[&new])?;}
+    scalar("INSERT INTO inbox_events(at,item,field,old,new,source) SELECT at,'missing:'||k,'missingDone',nullif(?,''),nullif(?,''),src FROM ip",&[&old,&new])?;
+    listing("{\"changed\":true}")
+}
+
+fn transcribe(reading:bool)->Reply{
+    if reading{return ok(get("SELECT json_group_array(json_object('id',id,'path',inc_media(sha,ext),'date',dt,'students',json(names),'sha256',sha) ORDER BY dt DESC) FROM ii JOIN media m ON m.sha256=sha WHERE ii.kind='voice' AND trim(txt)='' AND status<>'已移除' AND id NOT LIKE 'camera/%' AND id NOT IN(SELECT item FROM inbox_events WHERE field='stt') AND inc_media(sha,ext) IS NOT NULL")?);}
+    if get("SELECT json_type(b,'$.text')='text' AND kind='voice' FROM ip,ii WHERE id=ident")?!="1"{return bad("请选择语音并提供文字");}
+    if get("SELECT trim(txt)='' AND id NOT IN(SELECT item FROM inbox_events WHERE field='stt') FROM ip,ii WHERE id=ident")?!="1"{return Some(error(409,"已经转过了"));}
+    batch("CREATE TEMP VIEW IF NOT EXISTS inc_text AS SELECT ip.*,substr(trim(b->>'text'),1,20000) words,ii.note_id nid FROM ip JOIN ii ON id=ident;
+        INSERT INTO inbox_events(at,item,field,new,source,note) SELECT at,ident,'stt',CASE WHEN words='' THEN 'none' ELSE 'text' END,src,'语音补转' FROM inc_text;
+        INSERT OR IGNORE INTO inbox_state(id) SELECT ident FROM inc_text;
+        UPDATE inbox_state SET text=(SELECT words FROM inc_text),updated_at=(SELECT at FROM ip) WHERE id=(SELECT ident FROM inc_text WHERE words<>'');
+        INSERT INTO inbox_events(at,item,field,old,new,source,note) SELECT at,ident,'text','',words,src,'语音补转' FROM inc_text WHERE words<>'';
+        INSERT INTO note_edits(note_id,at,source,student,date,old_text,new_text) SELECT nid,at,src,student,date,'',words FROM inc_text JOIN notes ON id=nid WHERE words<>'' AND text='';
+        UPDATE notes SET text=(SELECT words FROM inc_text) WHERE id=(SELECT nid FROM inc_text WHERE words<>'') AND text=''")?;
+    ok(get("SELECT json_object('id',ident,'text',words,'none',json(CASE words WHEN '' THEN 'true' ELSE 'false' END)) FROM inc_text")?)
+}
+
+fn mime(ext:&str)->&str{
+    match ext{"jpg"|"jpeg"=>"image/jpeg","png"=>"image/png","heic"=>"image/heic","heif"=>"image/heif","mov"=>"video/quicktime","mp4"=>"video/mp4","m4v"=>"video/x-m4v","m4a"=>"audio/mp4","wav"=>"audio/wav","txt"=>"text/plain",_=>"application/octet-stream"}
+}
+fn file(sha:&str,ext:&str)->Reply{
+    if scalar("SELECT inc_media(?,?)",&[sha,ext])?.is_empty(){return Some(error(404,"原件不在媒体库里"));}
+    Some((200,format!("@file:{}:media/{}/{}.{}",mime(ext),&sha[..2],sha,ext)))
+}
+fn register(info:&str,kind:&str,name:&str)->Option<String>{
+    scalar("INSERT INTO media(sha256,ext,size,kind,original_name,added_at,source) SELECT ?1->>'sha',?1->>'ext',?1->>'size',?2,?3,at,src FROM ip WHERE true ON CONFLICT(sha256) DO NOTHING",&[info,kind,name])?;
+    scalar("SELECT ?1->>'sha'",&[info])
+}
+fn media(path:&str)->Reply{
+    if path=="/v1/inbox/tool"{
+        let data=get("SELECT json_object('path',inc_tool()) WHERE inc_tool() IS NOT NULL")?;
+        if data.is_empty(){return bad("素材编辑工具不可用");}
+        return ok(data);
+    }
+    if path=="/v1/inbox/card"{
+        let info=get("SELECT inc_jpeg(substr(b->>'image',24)) FROM ip WHERE substr(b->>'image',1,23)='data:image/jpeg;base64,'")?;
+        if info.is_empty(){return bad("卡片内容不对");}
+        let sha=register(&info,"card","card.jpg")?;
+        scalar("INSERT INTO cards(key,sha256,at,source) SELECT k,?1,at,src FROM ip WHERE (SELECT sha256 FROM cards WHERE key=k ORDER BY id DESC LIMIT 1) IS NOT ?1",&[&sha])?;
+        return ok(scalar("SELECT json_object('card',?||'.jpg')",&[&sha])?);
+    }
+    if path=="/v1/inbox/path" && get("SELECT b->>'card' IS NOT NULL FROM ip")?=="1"{
+        let data=get("SELECT json_object('card',b->>'card','path',inc_media(sha256,ext),'sha256',sha256) FROM ip,media WHERE sha256||'.jpg'=b->>'card' AND sha256 IN(SELECT sha256 FROM cards) AND inc_media(sha256,ext) IS NOT NULL")?;
+        if data.is_empty(){return Some(error(404,"找不到课堂卡片"));}
+        return ok(data);
+    }
+    if get("SELECT json_type(b,'$.id')='text' AND length(ident) BETWEEN 1 AND 300 AND substr(ident,1,1)<>'/' AND instr('/'||ident||'/','/../')=0 AND instr(ident,char(0))=0 FROM ip")?!="1"{return bad("收件编号无效");}
+    let sha=get("SELECT CASE WHEN b->>'edited' IN ('1','true') AND EXISTS(SELECT 1 FROM media WHERE sha256=edit->>'sha' AND inc_media(sha256,ext) IS NOT NULL) THEN edit->>'sha' ELSE sha END FROM ii,ip WHERE id=ident")?;
+    let ext=scalar("SELECT ext FROM media WHERE sha256=?1 AND inc_media(sha256,ext) IS NOT NULL",&[&sha])?;
+    if ext.is_empty(){return Some(error(404,"找不到素材"));}
+    if path=="/v1/inbox/file"{
+        let preview=get("SELECT coalesce(b->>'preview','0') FROM ip")?;
+        if !matches!(preview.as_str(),"0"|"1"){return bad("预览参数无效");}
+        if preview=="1" && mime(&ext).starts_with("video/") &&
+           scalar("SELECT inc_preview(?)",&[&sha])?=="1" {
+            return Some((200,format!("@file:video/mp4:previews/{}/{}.mp4",&sha[..2],sha)));
+        }
+        return file(&sha,&ext);
+    }
+    if path=="/v1/inbox/path"{
+        return ok(scalar("SELECT json_object('id',id,'path',inc_media(m.sha256,ext),'sha256',m.sha256,'size',m.size,'kind',ii.kind,'mime',?2,'name',m.original_name,'edited',json(CASE WHEN m.sha256=sha THEN 'false' ELSE 'true' END),'ext',ext) FROM ii,ip,media m WHERE id=ident AND m.sha256=?1",&[&sha,mime(&ext)])?);
+    }
+    let kind=get("SELECT kind FROM ii,ip WHERE id=ident AND kind IN ('video','photo')")?;
+    if kind.is_empty(){return bad("只有照片和视频可以编辑");}
+    let edit=get("SELECT json_object('rotate',(coalesce(b->>'rotate',0)+360)%360,'start',CASE WHEN kind='photo' THEN 0 ELSE coalesce(b->>'start',0) END,'end',CASE WHEN kind='video' THEN b->>'end' END) FROM ip,ii WHERE id=ident AND coalesce(b->>'rotate',0) IN (-270,-180,-90,0,90,180,270) AND coalesce(b->>'start',0)>=0 AND (b->>'end' IS NULL OR b->>'end'>coalesce(b->>'start',0))")?;
+    if edit.is_empty(){return bad("角度或时间不对");}
+    let old=get("SELECT coalesce(edit,'null') FROM ii,ip WHERE id=ident")?;
+    let restore=scalar("SELECT ?1->>'rotate'=0 AND ?1->>'start'<=0.05 AND ?1->>'end' IS NULL",&[&edit])?=="1";
+    let same=if restore{old=="null"}else{scalar("SELECT json_remove(?1,'$.sha','$.auto')=json(?2)",&[&old,&edit])?=="1"};
+    let mut new=String::from("null");
+    if !restore && !same{
+        let info=scalar("SELECT inc_edit(?1,?2,?3,?4->>'rotate',?4->>'start',?4->>'end')",&[&sha,&ext,&kind,&edit])?;
+        if info.is_empty(){return bad("素材未编辑，原件未改");}
+        let digest=register(&info,"edited","edit")?;
+        new=scalar("SELECT json_set(?,'$.sha',?,'$.auto',json('false'))",&[&edit,&digest])?;
+    }
+    if !same{
+        scalar("INSERT INTO inbox_state(id,edit,updated_at) SELECT ident,nullif(?,'null'),at FROM ip WHERE true ON CONFLICT(id) DO UPDATE SET edit=excluded.edit,updated_at=excluded.updated_at",&[&new])?;
+        scalar("INSERT INTO inbox_events(at,item,field,old,new,source) SELECT at,ident,'edit',nullif(?,'null'),nullif(?,'null'),src FROM ip",&[&old,&new])?;
+    }
+    ok(scalar("SELECT json_object('id',ident,'edit',json(?),'unchanged',json(?)) FROM ip",&[if restore{"null"}else{&edit},if same{"true"}else{"false"}])?)
+}
+
+fn upload()->Reply{
+    let name=get("SELECT b->>'$.headers.x-filename' FROM ip WHERE coalesce(b->>'$.headers.x-perf','')=''")?;
+    let decoded=match query_name(&name.replace("+","%2B")){Some(v)=>v,None=>return bad("文件名不对")};
+    let name=decoded.rsplit('/').next()?.rsplit('\\').next()?;
+    if !name.contains('.')||name.chars().count()>160{return bad("请检查文件名");}
+    let ext=name.rsplit('.').next()?.to_ascii_lowercase();
+    let cap=get("SELECT b->>'$.headers.x-capture-id' FROM ip")?;
+    let kind=match ext.as_str(){"jpg"|"jpeg"|"png"|"heic"|"heif"=>"photo","mp4"|"m4v"|"mov"=>"video","m4a" if !cap.is_empty()=>"voice","txt" if !cap.is_empty()=>"text",_=>return bad("文件格式不对")};
+    if name.starts_with('.')||name.len()>640||name.contains(':'){return bad("文件名不对");}
+    let mut meta=String::from("{}");
+    if !cap.is_empty(){
+        if cap.len()!=36 || !cap.bytes().all(|x|x.is_ascii_hexdigit()||x==b'-'){return bad("拍摄编号无效");}
+        meta=get("SELECT b64decode(b->>'$.headers.x-capture-metadata') FROM ip")?;
+        if scalar("SELECT CASE WHEN json_valid(?1) THEN ?1->>'id'=?2 AND coalesce(?1->>'kind','')<>'perf' ELSE 0 END",&[&meta,&cap])?!="1"{return bad("拍摄信息不对");}
+    }
+    let info=scalar("SELECT inc_upload(b->>'upload',?,coalesce(b->>'$.headers.x-sha256','')) FROM ip",&[&ext])?;
+    if info.is_empty(){return bad("文件未通过校验，手机原件保留");}
+    let sha=register(&info,kind,name)?;
+    let category=if kind=="voice"||kind=="text"{"笔记"}else{"照片与视频"};
+    let id=format!("{}/{}/{}",category,if cap.is_empty(){&sha[..32]}else{&cap},name);
+    let old=scalar("SELECT sha FROM ii WHERE id=?",&[&id])?;
+    if !old.is_empty()&&old!=sha{return Some(error(409,"目标文件冲突，未覆盖"));}
+    if old.is_empty(){
+        batch("CREATE TEMP TABLE IF NOT EXISTS inc_upload_data(meta,info,id,kind,name); DELETE FROM inc_upload_data")?;
+        scalar("INSERT INTO inc_upload_data VALUES (?,?,?,?,?)",&[&meta,&info,&id,kind,name])?;
+        batch("CREATE TEMP VIEW IF NOT EXISTS inc_meta_raw AS SELECT u.*,src,at,
+          CASE WHEN json_array_length(meta,'$.students')>0 THEN (SELECT json_group_array(value->>'name') FROM json_each(meta,'$.students') WHERE value->>'name' IS NOT NULL)
+          ELSE json_array(coalesce(meta->>'$.student.name',substr(name,1,instr(name||'_','_')-1))) END people,
+          coalesce(meta->>'text',info->>'text','') words,
+          coalesce((WITH RECURSIVE fragments(rest) AS (SELECT name UNION ALL SELECT substr(rest,instr(rest,'_')+1) FROM fragments WHERE instr(rest,'_')>0)
+          SELECT strftime('%Y-%m-%dT%H:%M:%S',substr(rest,1,10)||'T'||replace(substr(rest,12,8),'-',':')) FROM fragments WHERE rest GLOB '????-??-??_??-??-??_*' LIMIT 1),
+          strftime('%Y-%m-%dT%H:%M:%S',CASE WHEN json_type(meta,'$.date') IN ('integer','real') THEN datetime(978307200+(meta->>'date'),'unixepoch') ELSE meta->>'date' END,'+8 hours'),at) shot
+          FROM inc_upload_data u,ip;
+          CREATE TEMP TABLE IF NOT EXISTS inc_people(names);
+          DELETE FROM inc_people")?;
+        let names=normalize_people(&get("SELECT people FROM inc_meta_raw")?)?;
+        scalar("INSERT INTO inc_people VALUES(?)",&[&names])?;
+        batch("CREATE TEMP VIEW IF NOT EXISTS inc_meta AS SELECT meta,info,id,kind,name,src,at,names people,words,shot FROM inc_meta_raw,inc_people;
+          INSERT INTO notes(student,date,text,source,source_key,created_at,extra) SELECT people->>0,substr(shot,1,10),words,'phone','upload:手机上传/'||id,at,json_object('capture',meta->>'id','students',json_remove(people,'$[0]'),'kind',meta->>'kind','f8',json('true')) FROM inc_meta WHERE true ON CONFLICT(source_key) DO NOTHING;
+          INSERT OR IGNORE INTO note_files SELECT n.id,info->>'path',info->>'sha' FROM notes n,inc_meta m WHERE source_key='upload:手机上传/'||m.id;
+          INSERT INTO inbox_items(id,note_id,sha256,kind,students,shot_at,size,device,text,origin,added_at,extra)
+          SELECT m.id,n.id,info->>'sha',kind,people,shot,info->>'size',meta->>'deviceModel',words,'phone',at,json_object('capture',meta->>'id','via','phone') FROM inc_meta m,notes n WHERE source_key='upload:手机上传/'||m.id;
+          INSERT INTO inbox_state(id,sha256,students,text,updated_at,sent_to) SELECT id,info->>'sha',people,words,at,'[]' FROM inc_meta;
+          INSERT INTO inbox_events(at,item,field,new,source) SELECT idate.at,idate.id,'import',json_object('status','新','students',json(people)),idate.src FROM inc_meta idate")?;
+    }
+    ok(scalar("SELECT json_object('filename',?,'bytes',?->>'size','sha256',?,'captureId',?,'id',?,'created',json(?))",&[name,&info,&sha,&cap,&id,if old.is_empty(){"true"}else{"false"}])?)
+}
+
+fn archive(path:&str)->Reply{
+    if path=="/v1/inbox/archive"{
+        let data=get("SELECT json_object('key',k,'at',a.at,'folder',inc_archive(folder),'files',coalesce(json_array_length(files),0)) FROM active_archive a,ip WHERE key=k AND inc_archive(folder) IS NOT NULL")?;
+        if data.is_empty(){return Some(error(404,"这节课还没存档"));}
+        return ok(data);
+    }
+    calendar()?;
+    let undo=path=="/v1/inbox/unsend";
+    batch("CREATE TEMP VIEW IF NOT EXISTS inc_group AS SELECT i.*,person,day,k,src,at FROM ii i,ip WHERE day=substr(dt,1,10)
+      AND person IN(SELECT value FROM json_each(names));
+      CREATE TEMP TABLE IF NOT EXISTS inc_restore(id PRIMARY KEY,prior,later);
+      DELETE FROM inc_restore;
+      CREATE TEMP VIEW IF NOT EXISTS inc_chain AS SELECT a.* FROM archives a,ip WHERE key=k AND id>coalesce((SELECT max(id) FROM archives WHERE key=k AND action='undo'),0) AND action IN ('sent','import');
+      CREATE TEMP VIEW IF NOT EXISTS inc_previous AS SELECT p.*,a.folder,a.origin,coalesce(b->>'text','') words,day||' '||substr('日一二三四五六',cast(strftime('%w',day) AS int)+1,1) label FROM ip p LEFT JOIN active_archive a ON key=k;
+      INSERT OR IGNORE INTO inbox_state(id) SELECT id FROM inc_group")?;
+    if undo{
+        batch("INSERT INTO inc_restore
+           SELECT id,json_object('status',status,'sentTo',json(dest)),CASE
+             WHEN EXISTS(SELECT 1 FROM inc_chain WHERE action='import') OR NOT EXISTS(SELECT 1 FROM inc_chain,json_each(before) j WHERE j.key=g.id)
+             THEN CASE WHEN status='已发家长' OR person IN(SELECT value FROM json_each(dest)) THEN json_object('status',CASE WHEN status='已发家长' THEN '新' ELSE status END,'sentTo',json((SELECT json_group_array(value) FROM json_each(dest) WHERE value<>person))) END
+             WHEN (SELECT value->>'status' FROM inc_chain a,json_each(after) j WHERE j.key=g.id ORDER BY a.id DESC LIMIT 1)=status
+              AND (SELECT value->>'sentTo' FROM inc_chain a,json_each(after) j WHERE j.key=g.id ORDER BY a.id DESC LIMIT 1)=json(dest)
+             THEN (SELECT value FROM inc_chain a,json_each(before) j WHERE j.key=g.id ORDER BY a.id LIMIT 1) END
+           FROM inc_group g")?;
+        if get("SELECT origin='new' AND inc_archive(folder) IS NOT NULL FROM inc_previous")?=="1"{
+            if get("SELECT inc_move(folder,person,label,'',NULL) FROM inc_previous")?.is_empty(){return bad("归档无法撤销");}
+        }
+        get("INSERT INTO archives(key,action,at,folder,origin,source) SELECT k,'undo',at,folder,'new',src FROM inc_previous WHERE EXISTS(SELECT 1 FROM inc_chain)")?;
+    }else{
+        if get("SELECT length(words)<=20000 AND (trim(words)<>'' OR EXISTS(SELECT 1 FROM inc_group WHERE status NOT IN ('已移除','预删除'))) FROM inc_previous")?!="1"{return bad("这节课没有资料或文字过长");}
+        batch("CREATE TEMP VIEW IF NOT EXISTS inc_files AS SELECT m.sha256,m.ext,printf('%02d_',row_number() OVER(ORDER BY dt DESC,id DESC))||coalesce(m.original_name,m.sha256||'.'||m.ext) filename
+          FROM inc_group g LEFT JOIN media m ON m.sha256=coalesce((SELECT sha256 FROM media WHERE sha256=edit->>'sha' AND inc_media(sha256,ext) IS NOT NULL),sha)
+          WHERE g.kind IN ('photo','video') AND status NOT IN ('已移除','预删除');
+          INSERT INTO inc_restore SELECT id,json_object('status',status,'sentTo',json(dest)),json_object(
+            'status',CASE WHEN NOT EXISTS(SELECT 1 FROM json_each(names) WHERE value<>person AND value NOT IN(SELECT value FROM json_each(dest))) THEN '已发家长' ELSE status END,
+            'sentTo',json(CASE WHEN json_array_length(names)>1 THEN (SELECT json_group_array(DISTINCT value ORDER BY value) FROM json_each(json_insert(dest,'$[#]',person))) ELSE dest END))
+            FROM inc_group WHERE status NOT IN ('已移除','预删除')")?;
+        if get("SELECT count(*) FROM inc_files WHERE inc_media(sha256,ext) IS NULL")?!="0"{return Some(error(404,"原件不在媒体库里"));}
+        let files=get("SELECT json_group_array(json_object('sha256',sha256,'name',filename,'ext',ext) ORDER BY filename) FROM inc_files")?;
+        if scalar("SELECT count(*) FROM inc_previous p JOIN active_archive a ON a.key=p.k WHERE a.text=trim(words) AND a.files=? AND inc_archive(a.folder) IS NOT NULL AND NOT EXISTS(SELECT 1 FROM inc_restore r WHERE prior<>later OR NOT EXISTS(SELECT 1 FROM json_each(a.after) WHERE key=r.id AND value=r.prior))",&[&files])?=="1"{
+            let extra=get("SELECT json_object('already',json('true'),'works',0,'archived',json_object('folder',folder,'files',json_array_length(files),'at',a.at)) FROM active_archive a,ip WHERE key=k")?;
+            return listing(&extra);
+        }
+        let folder=scalar("SELECT inc_move(folder,person,day||' 周'||substr(label,-1)||coalesce((SELECT ' '||min(start) FROM inc_classes c WHERE c.student=person AND c.date=p.day),''),words,?) FROM inc_previous p",&[&files])?;
+        if folder.is_empty(){return bad("归档失败，未改状态");}
+        scalar("INSERT INTO archives(key,action,at,text,files,folder,before,after,origin,source) SELECT k,'sent',at,trim(words),?,?,(SELECT json_group_object(id,json(prior)) FROM inc_restore),(SELECT json_group_object(id,json(later)) FROM inc_restore),'new',src FROM inc_previous",&[&files,&folder])?;
+    }
+    batch("INSERT INTO inbox_events(at,item,field,old,new,source) SELECT at,id,'status',prior->>'status',later->>'status',src FROM inc_restore,ip WHERE prior->>'status'<>later->>'status';
+      INSERT INTO inbox_events(at,item,field,old,new,source) SELECT at,id,'sentTo',prior->>'sentTo',later->>'sentTo',src FROM inc_restore,ip WHERE prior->>'sentTo'<>later->>'sentTo';
+      UPDATE inbox_state AS st SET status=later->>'status',sent_to=later->>'sentTo',updated_at=at FROM inc_restore r,ip WHERE r.id=st.id AND later IS NOT NULL AND later<>prior")?;
+    if undo{return ok(get("SELECT json_object('ok',json('true'),'reverted',json_group_array(id) FILTER(WHERE later<>prior),'kept',json_group_array(id) FILTER(WHERE later IS NULL),'folder',inc_moved()) FROM inc_restore")?);}
+    let extra=get("SELECT json_object('works',0,'archived',json_object('folder',folder,'files',json_array_length(files),'at',a.at)) FROM active_archive a,ip WHERE key=k")?;
+    listing(&extra)
+}
+
+fn camera(path:&str)->Reply{
+    if path=="/v1/camera"{
+        return ok(get("WITH last AS (SELECT coalesce((SELECT summary FROM inbox_imports ORDER BY id DESC LIMIT 1),json_object('running',json('false'))) j)
+          SELECT json_object('volumes',json(inc_volumes()),'job',json(coalesce(inc_progress(),CASE WHEN j->>'running' THEN
+          json_set(j,'$.running',json('false'),'$.current','','$.errors',json_array('导入已中断，请重新扫描后重试')) ELSE j END))) FROM last")?);
+    }
+    if path=="/v1/camera/file"{
+        let info=get("SELECT inc_copy(vol,b->>'path') FROM ip")?;
+        if info.is_empty(){return Some(error(404,"找不到卡上的文件"));}
+        return file(&scalar("SELECT ?->>'sha'",&[&info])?,&scalar("SELECT ?->>'ext'",&[&info])?);
+    }
+    if get("SELECT vol IN (SELECT value FROM json_each(inc_volumes())) FROM ip")?!="1"{return bad("找不到存储卡");}
+    if path=="/v1/camera/scan"{
+        calendar()?;
+        if get("SELECT typeof(coalesce(b->>'offset',0))='integer' AND abs(coalesce(b->>'offset',0))<=576000 FROM ip")?!="1"{return bad("偏移太大");}
+        // Camera shot is local wall time. Compare it with the same local clock.
+        return ok(get("WITH raw AS (SELECT value f,substr(at,1,19) at,date(today,'-13 days','weekday 1') since,
+          strftime('%Y-%m-%dT%H:%M:%S',coalesce(value->>'capture',datetime(value->>'mtime','unixepoch','+8 hours')),printf('%+d minutes',coalesce(b->>'offset',0))) shot FROM ip,json_each(inc_files(vol))),
+          scanned AS (SELECT *, (SELECT json_group_array(json_object('course',course,'time',start||'–'||end,'teacher',teacher,'students',json(students),'start',start,'end',end)) FROM slots WHERE date=substr(shot,1,10) AND shot>=since AND (substr(shot,12,5)>=start AND substr(shot,12,5)<end OR (datetime(shot) BETWEEN datetime(date||' '||start,'-10 minutes') AND datetime(date||' '||end,'+10 minutes')
+            AND NOT EXISTS(SELECT 1 FROM slots q WHERE q.date=substr(shot,1,10) AND substr(shot,12,5)>=q.start AND substr(shot,12,5)<q.end)))) lessons FROM raw),
+            offsets(h) AS (SELECT -48 UNION ALL SELECT h+1 FROM offsets WHERE h<48),
+            samples AS (SELECT datetime(shot,printf('%+d minutes',-coalesce(b->>'offset',0))) t FROM scanned,ip ORDER BY f->>'path' DESC LIMIT 200),
+            scores AS (SELECT h,count(*) hits FROM offsets,samples WHERE EXISTS(SELECT 1 FROM slots WHERE datetime(t,printf('%+d hours',h)) BETWEEN datetime(date||' '||start,'-10 minutes') AND datetime(date||' '||end,'+10 minutes')) GROUP BY h),
+            advice AS (SELECT h,hits FROM scores WHERE hits>(SELECT count(*) FROM scanned WHERE json_array_length(lessons)>0)
+             AND ((SELECT count(*) FROM scanned WHERE json_array_length(lessons)>0)*2<(SELECT count(*) FROM scanned WHERE shot>=since) OR NOT EXISTS(SELECT 1 FROM scanned WHERE shot>=date(since,'+7 days'))) ORDER BY hits DESC,h LIMIT 1)
+          SELECT json_object('volume',vol,'offset',coalesce(b->>'offset',0),'now',substr(at,1,16),'since',date(today,'-13 days','weekday 1'),
+            'older',(SELECT count(*) FROM scanned WHERE shot<since),'checks',(SELECT json_group_array(message) FROM (
+              SELECT '没有找到视频或照片，请检查存储卡' message WHERE NOT EXISTS(SELECT 1 FROM scanned)
+              UNION ALL SELECT '本周没有拍摄记录，请检查日期或相机时间' WHERE EXISTS(SELECT 1 FROM scanned) AND NOT EXISTS(SELECT 1 FROM scanned WHERE shot>=date(since,'+7 days'))
+              UNION ALL SELECT '拍摄时间晚于现在，请检查相机时间' WHERE EXISTS(SELECT 1 FROM scanned WHERE datetime(shot)>datetime(scanned.at,'+30 minutes')))),
+            'suggest',(SELECT json_object('minutes',h*60,'matched',hits,'label',CASE WHEN h=0 THEN '不调整' WHEN h>0 THEN '往后 '||h||' 小时' ELSE '往前 '||(-h)||' 小时' END) FROM advice),'store','新课达媒体库','files',
+            (SELECT json_group_array(json_object('path',f->>'path','name',f->>'name','size',f->>'size','kind',CASE WHEN f->>'ext' IN ('mp4','mov','mts','m4v') THEN 'video' ELSE 'photo' END,
+            'shot',shot,'source',CASE WHEN f->>'capture' IS NOT NULL THEN '相机记录' ELSE '文件时间' END,'lessons',json(lessons),'students',json(CASE WHEN json_array_length(lessons)=1 THEN lessons->>'$[0].students' ELSE '[]' END),
+            'mark',NULL,'thumb',f->>'thumb','imported',json(CASE WHEN 'camera/'||(f->>'key') IN (SELECT id FROM ii) THEN 'true' ELSE 'false' END),
+            'recent',json(CASE WHEN shot>=since THEN 'true' ELSE 'false' END),'future',json(CASE WHEN datetime(shot)>datetime(scanned.at,'+30 minutes') THEN 'true' ELSE 'false' END))) FROM scanned)) FROM ip")?);
+    }
+    if get("SELECT json_type(b,'$.items')='array' AND json_array_length(b,'$.items') BETWEEN 1 AND 500 AND NOT EXISTS(
+       SELECT 1 FROM json_each(b,'$.items') i WHERE i.type<>'object' OR datetime(i.value->>'shot') IS NULL OR inc_camera(vol,i.value->>'path') IS NULL OR coalesce(json_array_length(i.value,'$.students'),0)=0
+       OR EXISTS(SELECT 1 FROM json_each(i.value,'$.students') j WHERE j.type<>'text' OR j.value NOT IN(SELECT name FROM students WHERE in_roster=1))) FROM ip")?!="1"{return bad("请检查导入文件、时间和学生");}
+    if get("SELECT coalesce(inc_progress()->>'running',0)")?=="1"{return bad("上一批还在复制，请等它完成");}
+    let plan=get("SELECT json_group_array(json_object('vol',vol,'src',src,'students',json(i.value->>'students'),'shot',i.value->>'shot','meta',json(inc_camera(vol,i.value->>'path')))) FROM ip,json_each(b,'$.items') i")?;
+    let initial=scalar("SELECT json_object('running',json('true'),'total',sum(value->>'$.meta.size'),'done',0,'count',count(*),'copied',0,'current','','errors',json_array()) FROM json_each(?)",&[&plan])?;
+    // The worker executes only these fixed statements. Both the plan and
+    // file results travel separately as bound parameters. No user SQL.
+    let apply="INSERT INTO temp.inc_copy SELECT 'camera/'||(?1->>'$.meta.key'),?1->>'students',?1->>'shot',?1->>'meta',?2,CASE WHEN ?1->>'$.meta.ext' IN ('mp4','mov','mts','m4v') THEN 'video' ELSE 'photo' END,?1->>'src',strftime('%Y-%m-%dT%H:%M:%S+08:00','now','+8 hours');
+      SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM inc_copy c JOIN phones p ON c.src='desktop:'||p.no WHERE p.role='desktop' AND p.revoked_at IS NULL) THEN '设备权限已撤销'
+        WHEN EXISTS(SELECT 1 FROM inc_copy c,json_each(c.people) j WHERE j.value NOT IN (SELECT name FROM students WHERE in_roster=1)) THEN '学生名单已改变'
+        WHEN EXISTS(SELECT 1 FROM inc_copy c JOIN inbox_items i ON i.id=c.id WHERE i.sha256<>c.info->>'sha') THEN '同一编号的相机原件已变动' END;
+      INSERT OR IGNORE INTO media(sha256,ext,size,kind,original_name,added_at,source) SELECT info->>'sha',info->>'ext',info->>'size',kind,meta->>'name',at,src FROM inc_copy;
+      INSERT INTO inbox_events(at,item,field,new,source,note) SELECT at,id,'import',json_object('students',json(people)),src,'相机导入' FROM inc_copy WHERE id NOT IN(SELECT id FROM inbox_items);
+      INSERT OR IGNORE INTO inbox_items(id,sha256,kind,students,shot_at,size,origin,added_at,extra,device,text)
+       SELECT id,info->>'sha',kind,people,shot,info->>'size','camera',at,json_object('card_name',meta->>'name'),'相机','' FROM inc_copy;
+      INSERT OR IGNORE INTO inbox_state(id,sha256,students,sent_to,updated_at) SELECT id,info->>'sha',people,'[]',at FROM inc_copy;
+      SELECT '相机记录未写入' WHERE NOT EXISTS(SELECT 1 FROM inc_copy c JOIN inbox_items i ON i.id=c.id JOIN media m ON m.sha256=i.sha256 JOIN inbox_state s ON s.id=i.id WHERE i.sha256=c.info->>'sha' AND m.size=c.info->>'size');
+      DELETE FROM inc_copy";
+    let finalize="INSERT INTO inbox_imports(at,ok,summary) SELECT strftime('%Y-%m-%dT%H:%M:%S+08:00','now','+8 hours'),json_array_length(?1,'$.errors')=0,?1";
+    scalar("INSERT INTO inbox_imports(at,ok,summary) SELECT at,0,? FROM ip",&[&initial])?;
+    if scalar("SELECT inc_enqueue(?,?,?,?)",&[&plan,&initial,&apply.replace('\n'," "),finalize])?!="1"{return bad("导入未启动，请检查空间或等待上一批完成");}
+    ok(initial)
+}

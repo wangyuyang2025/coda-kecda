@@ -1,0 +1,497 @@
+#![dialect(Rust)]
+// 03 交接（隔离测试）
+// HTTP → route → 单连接事务 → ready → 周快照与周调整 → 版本/已记课/试听校验 → 提交。
+// ready 的共享临时表说明见下。scalar 要把多行静态 SQL 的换行折为空格。
+// 今天页顺序读取三组已鉴权的报表。各模块独立结束读事务，合并前检查主库版本和北京日期。
+// 单次 week-change 也保护已记课，move 补齐省略的时间。版本按库内 JSON 原文
+// 计算，修改时写紧凑 JSON，跨版本保存应先刷新。并发测试覆盖同服务多个
+// HTTP 客户端和外部库锁，尚未验证多实例或真实历史数据。
+// 契约覆盖重叠、老师占用和试听版本，SQL 投影及完整事务以端到端测试核验。
+use super::{batch,Reply,bad,ok,run,conflict,scalar,error,query_name,rules,replay};
+
+pub fn handles(path: &str) -> bool {
+    matches!(path, "/v1/schedule" | "/v1/schedule/fixed" | "/v1/schedule/cancelled" | "/v1/today"
+        | "/v1/schedule/set" | "/v1/schedule/add" | "/v1/schedule/move" | "/v1/schedule/remove"
+        | "/v1/schedule/week-change" | "/v1/schedule/week-set" | "/v1/trial/save" | "/v1/trial/cancel")
+}
+
+// One connection, one request transaction. Views read only the selected week's
+// snapshot, plus weeks with live appointments during a fixed schedule write.
+const VIEWS: &str = "
+CREATE TEMP TABLE IF NOT EXISTS ctx(body,src,hide,today,day,mon,now,action);
+CREATE TEMP TABLE IF NOT EXISTS weeks(mon PRIMARY KEY);
+CREATE TEMP VIEW IF NOT EXISTS days(day,n) AS VALUES
+ ('周一',0),('周二',1),('周三',2),('周四',3),('周五',4),('周六',5),('周日',6);
+CREATE TEMP VIEW IF NOT EXISTS colors(color,num) AS VALUES
+ ('both',0),('red',1),('orange',2),('yellow',3),('green',4),('cyan',5),('blue',6),('purple',7);
+CREATE TEMP VIEW IF NOT EXISTS live AS SELECT * FROM trial_events WHERE cancelled=0
+ AND revision IN (SELECT max(revision) FROM trial_events GROUP BY id);
+CREATE TEMP VIEW IF NOT EXISTS current_rows AS SELECT
+ json_group_array(json_object('day',day,'dual',dual,'end',end,'id',id,'name',name,
+ 'removed',removed,'start',start,'students',students,'teacher',teacher,'units',units,'source',source)
+ ORDER BY id) AS rows FROM courses;
+CREATE TEMP VIEW IF NOT EXISTS base AS
+ SELECT w.mon,x.value AS raw,x.value->>'id' AS course,x.value->>'name' AS name,
+ x.value->>'students' AS students,x.value->>'day' AS day,x.value->>'start' AS start,x.value->>'end' AS end,
+ x.value->>'teacher' AS teacher,x.value->>'units' AS units,x.value->>'dual' AS dual,x.value->>'removed' AS removed
+ FROM weeks w,json_each(coalesce((SELECT rows FROM course_versions WHERE until_week>w.mon ORDER BY until_week LIMIT 1),
+ (SELECT rows FROM current_rows))) x;
+CREATE TEMP VIEW IF NOT EXISTS slots AS
+ WITH items AS (
+ SELECT b.mon,b.course,b.name,b.students,coalesce(m.day,b.day) day,coalesce(m.start,b.start) start,
+ coalesce(m.end,b.end) end,coalesce(m.teacher,b.teacher) teacher,b.units,b.dual,m.type changed,
+ CASE WHEN m.id IS NOT NULL THEN json_object('day',b.day,'start',b.start,'end',b.end) END was
+ FROM base b LEFT JOIN week_changes m ON m.rowid=(SELECT max(rowid) FROM week_changes WHERE
+ week=b.mon AND course=b.course AND type='move')
+ WHERE NOT b.removed AND NOT EXISTS(SELECT 1 FROM week_changes WHERE week=b.mon AND course=b.course AND type='cancel')
+ UNION ALL SELECT week,id,name,students,day,start,end,teacher,coalesce(units,1),dual,type,NULL
+ FROM week_changes WHERE type='add' AND week IN (SELECT mon FROM weeks))
+ SELECT i.*,date(i.mon,'+'||d.n||' days') date,
+ CASE changed WHEN 'move' THEN '本周改时间' WHEN 'add' THEN '本周加课' END tag FROM items i JOIN days d USING(day);
+CREATE TEMP VIEW IF NOT EXISTS records AS SELECT l.*,
+ CASE kind WHEN 'lesson' THEN '上课' WHEN 'leave' THEN '请假' ELSE '旷课' END status
+ FROM ledger l WHERE kind IN ('lesson','noshow','leave')
+ AND NOT EXISTS(SELECT 1 FROM ledger v WHERE v.kind='void' AND v.target=l.id);
+CREATE TEMP VIEW IF NOT EXISTS roster AS SELECT s.*,j.value student,
+ EXISTS(SELECT 1 FROM packages p WHERE p.student=j.value AND s.date BETWEEN p.start AND p.end) ip
+ FROM slots s,json_each(s.students) j WHERE s.mon=(SELECT mon FROM ctx);
+CREATE TEMP VIEW IF NOT EXISTS booked AS SELECT r.course,r.date,r.student,r.ip,
+ CASE min(CASE l.kind WHEN 'lesson' THEN 1 WHEN 'noshow' THEN 2 ELSE 3 END)
+ WHEN 1 THEN '上课' WHEN 2 THEN '旷课' ELSE '请假' END status,
+ json_group_array(json_object('id',l.id,'kind',l.kind) ORDER BY l.sort_ts,l.seq) tx
+ FROM roster r JOIN records l ON l.date=r.date AND l.student=r.student AND (l.course=r.course OR coalesce(l.course,'')='')
+ GROUP BY r.course,r.date,r.student;
+CREATE TEMP VIEW IF NOT EXISTS changes AS SELECT w.*,json_object('course',course,'day',day,'dual',json(dual),
+ 'end',end,'id',id,'name',name,'note',note,'start',start,'students',json(students),'teacher',teacher,'type',type,'units',units) item
+ FROM week_changes w WHERE week=(SELECT mon FROM ctx) ORDER BY rowid;
+CREATE TEMP VIEW IF NOT EXISTS fixed AS SELECT json_group_array(json_object('course',id,'name',name,'students',json(students),
+ 'day',day,'start',start,'end',end,'teacher',teacher,'units',units,'dual',json(dual)) ORDER BY id) rows,
+ 'nk-'||substr(sha256(json_group_array(json_object('day',day,'dual',dual,'end',end,'id',id,'name',name,
+ 'removed',removed,'start',start,'students',students,'teacher',teacher,'units',units) ORDER BY id)),1,16) revision
+ FROM courses WHERE removed=0;
+CREATE TEMP VIEW IF NOT EXISTS week_rev AS SELECT 'nk-'||substr(sha256(json_object(
+ 'base',json_group_array(json_object('day',day,'dual',dual,'end',end,'id',course,'name',name,
+ 'removed',removed,'start',start,'students',students,'teacher',teacher,'units',units) ORDER BY course),
+ 'changes',json((SELECT json_group_array(json(item) ORDER BY id) FROM changes)))),1,16) revision
+ FROM base WHERE mon=(SELECT mon FROM ctx) AND removed=0;
+DELETE FROM weeks; DELETE FROM ctx";
+
+// Call inside the caller's transaction. Resets the connection-local ctx and
+// weeks tables only. For dated slots, INSERT OR IGNORE INTO weeks(mon) VALUES(?)
+// with Beijing Mondays, then SELECT * FROM slots WHERE mon=?. For roster,
+// booked, week_rev or changes also INSERT INTO ctx(mon) VALUES(?) once.
+// fixed and records need no context. Never interleave requests on this pipe.
+pub fn ready() -> Option<()> { batch(VIEWS) }
+
+fn appointments(today: bool) -> Option<String> {
+    scalar("SELECT json_group_array(json(CASE WHEN hide THEN json_remove(item,'$.memo') ELSE item END) ORDER BY date,start,id)
+    FROM ctx,(SELECT date,start,id,json_object('id',id,'revision',revision,'date',date,'start',start,'end',end,
+    'name',name,'teacher',teacher,'memo',memo) item FROM live)
+    WHERE CASE WHEN ?='1' THEN date=day ELSE date BETWEEN mon AND date(mon,'+6 days') END",
+    &[if today { "1" } else { "0" }])
+}
+
+fn week() -> Option<String> {
+    run("WITH people AS MATERIALIZED (SELECT * FROM roster), booked_rows AS MATERIALIZED (SELECT * FROM booked) SELECT json_object('week',ctx.mon,'revision',(SELECT revision FROM week_rev),
+    'fixed_revision',(SELECT revision FROM fixed),
+    'weeks_with_changes',(SELECT json_group_array(DISTINCT week ORDER BY week) FROM week_changes),
+    'changes',(SELECT json_group_array(json(item)) FROM changes),
+    'cancelled',(SELECT json_group_array(json_object('course',course,'note',note)) FROM changes WHERE type='cancel'),
+    'base',(SELECT json_group_array(json_object('course',course,'name',name,'students',json(students),
+    'day',day,'start',start,'end',end,'teacher',teacher,'units',units,'dual',json(dual)) ORDER BY course)
+    FROM base WHERE mon=ctx.mon AND NOT removed),
+    'courses',(SELECT json_group_array(json_object('date',date,'course',course,'name',name,'students',json(students),
+    'day',day,'start',start,'end',end,'teacher',teacher,'units',units,'dual',json(dual),'was',json(was),
+    'changed',changed,'tag',tag,'in_package',(SELECT json_group_array(student) FROM people WHERE course=s.course AND ip),
+    'booked',(SELECT json_group_object(student,json_object('status',status,'tx',json(tx),'in_package',
+    json(iif(ip,'true','false')))) FROM booked_rows WHERE course=s.course)) ORDER BY date,start,course)
+    FROM slots s WHERE mon=ctx.mon)) FROM ctx")
+}
+
+// Compare occupied intervals in Rattle using the same checked predicates as the
+// ledger regression suite. SQL provides only day-matched candidate pairs.
+fn collisions() -> Option<bool> {
+    let pairs = run("WITH occupied AS (
+    SELECT date,start,end,teacher,dual,NULL tid FROM slots
+    UNION ALL SELECT date,start,end,teacher,NULL,id FROM live)
+    SELECT group_concat(printf('%d %d %d %d %d %d %d %d',
+    substr(t.start,1,2)*60+substr(t.start,4),substr(t.end,1,2)*60+substr(t.end,4),a.num,
+    substr(s.start,1,2)*60+substr(s.start,4),substr(s.end,1,2)*60+substr(s.end,4),
+    substr(s.start,1,2)*60+substr(s.start,4)+coalesce(s.dual->>'minutes',0),l.num,r.num),'|')
+    FROM live t JOIN occupied s ON s.date=t.date AND s.tid IS NOT t.id
+    JOIN colors a ON a.color=t.teacher LEFT JOIN colors l ON l.color=coalesce(s.dual->>'left',s.teacher)
+    LEFT JOIN colors r ON r.color=coalesce(s.dual->>'right',s.teacher),ctx
+    WHERE (ctx.action='save' OR (s.tid IS NULL AND t.date>=ctx.today)) AND date(t.date,'-6 days','weekday 1') IN (SELECT mon FROM weeks)
+    AND (ctx.action!='save' OR t.revision=last_insert_rowid()) AND t.start<s.end AND s.start<t.end")?;
+    for pair in pairs.split('|') {
+        if !pair.is_empty() && replay::trial_conflict(pair)? { return Some(true); }
+    }
+    Some(false)
+}
+
+fn trial(cancel: bool) -> Reply {
+    if run("SELECT count(*) FROM ctx,json_each(body) WHERE key NOT IN ('id','revision')
+        AND (action='cancel' OR key NOT IN ('name','date','start','end','teacher','memo')
+        OR type!='text' OR instr(value,char(0))>0)")? != "0" { return bad("试听预约参数不对"); }
+    if cancel || run("SELECT json_type(body,'$.id') IS NOT NULL OR json_type(body,'$.revision') IS NOT NULL FROM ctx")?=="1" {
+        if run("SELECT json_type(body,'$.id')='text' AND json_type(body,'$.revision')='integer' FROM ctx")? != "1" {
+            return bad("改约或取消需要预约编号和版本");
+        }
+        let state = run("SELECT revision||' '||cancelled FROM trial_events,ctx WHERE id=body->>'id' ORDER BY revision DESC LIMIT 1")?;
+        let mut fields = state.split_whitespace();
+        let supplied = run("SELECT body->>'revision' FROM ctx")?;
+        if state.is_empty() || !rules::may_edit(fields.next()?.parse::<u32>().ok()?,
+            supplied.parse::<u32>().unwrap_or(0),fields.next()?=="1") { return conflict("预约已变动，请刷新后再试"); }
+    }
+    if cancel {
+        run("INSERT INTO trial_events(id,name,date,start,end,teacher,memo,cancelled,at,source)
+        SELECT id,name,date,start,end,teacher,memo,1,now,src FROM live,ctx WHERE id=body->>'id'")?;
+    } else {
+        if run("WITH t AS (SELECT trim(body->>'name') name,trim(body->>'date') date,trim(body->>'start') start,
+        trim(body->>'end') end,trim(body->>'teacher') teacher,trim(coalesce(body->>'memo','')) memo,now FROM ctx)
+        SELECT length(name) BETWEEN 1 AND 80 AND length(memo)<=500 AND teacher IN (SELECT color FROM colors WHERE num>0)
+        AND date(date,'+0 days')=date AND date>='0001-01-01' AND date||'T'||start>=substr(now,1,16)
+        AND start GLOB '[0-2][0-9]:[0-5][0-9]' AND end GLOB '[0-2][0-9]:[0-5][0-9]'
+        AND start<end AND end<'24:00' FROM t")? != "1" { return bad("请检查姓名、老师、备注和预约时间（北京时间）"); }
+        run("INSERT INTO trial_events(id,name,date,start,end,teacher,memo,cancelled,at,source)
+        SELECT coalesce(body->>'id',lower(hex(randomblob(16)))),trim(body->>'name'),trim(body->>'date'),
+        trim(body->>'start'),trim(body->>'end'),trim(body->>'teacher'),trim(coalesce(body->>'memo','')),0,now,src FROM ctx")?;
+        if collisions()? { return conflict("试听与已有课程重叠，请换时间或老师"); }
+    }
+    ok(run("SELECT json_object('id',id,'revision',revision,'name',name,'date',date,'start',start,'end',end,
+    'teacher',teacher,'memo',memo,'cancelled',json(iif(cancelled,'true','false')))
+    FROM trial_events WHERE revision=last_insert_rowid()")?)
+}
+
+fn today() -> Reply {
+    let sessions = run("WITH t AS (SELECT r.*,ctx.now,
+    (SELECT group_concat(DISTINCT status ORDER BY status) FROM records l WHERE l.student=r.student AND l.date=r.date) state,
+    (SELECT json_group_array(json_object('id',id,'status',status) ORDER BY sort_ts,seq) FROM records l
+        WHERE l.student=r.student AND l.date=r.date) tx,
+    EXISTS(SELECT 1 FROM notes WHERE student=r.student AND date=r.date AND
+        (notes.text<>'' OR EXISTS(SELECT 1 FROM note_files f WHERE f.note_id=notes.id))) noted
+    FROM roster r,ctx WHERE r.date=ctx.day),
+    commands AS (SELECT *,printf(' %s --date %s --time %s-%s --course %s',
+        CASE WHEN student GLOB '*[^a-zA-Z0-9_一-鿿-]*' OR student LIKE '-%'
+        THEN char(39)||replace(student,char(39),char(39,34,39,34,39))||char(39) ELSE student END,
+        date,start,end,CASE WHEN course GLOB '*[^a-zA-Z0-9_一-鿿-]*'
+        THEN char(39)||replace(course,char(39),char(39,34,39,34,39))||char(39) ELSE course END) args FROM t)
+    SELECT json_group_array(json_object('time',start||'-'||end,'course',course,'student',student,'teacher',teacher,
+    'units',units,'status',coalesce(replace(state,',','/'),'没记'),'tag',tag,'date',date,'week',mon,
+    'started',json(iif(date||'T'||start<=now,'true','false')),'over',json(iif(date||'T'||end<=now,'true','false')),
+    'record_cmds',json_object('attend','lessons.py hours attend'||args,
+        'leave','lessons.py hours leave'||args,'noshow','lessons.py hours noshow'||args),
+    'off',json(iif(state='请假','true','false')),'tx',json(tx),'has_note',json(iif(noted,'true','false')),
+    'missing_note',json(iif(NOT noted AND instr(state,'上课'),'true','false'))) ORDER BY start,course) FROM commands")?;
+    let (renew,due)=super::hours::reminders()?;
+    let gaps=super::followup::missing_count()?;
+    ok(scalar("WITH s AS (SELECT value->>'student' student,value->>'status' status,value->>'time' time,
+    value->>'missing_note' missing FROM json_each(?1))
+    SELECT json_remove(json_object('date',day,'weekday',(SELECT days.day FROM days WHERE n=julianday(ctx.day)-julianday(mon)),
+    'sessions',json(?1),'trials',json(?2),'renew_soon',json(?3),'makeup_due',json(?4),
+    'counts',json_object('gaps',json(?5),'sessions',(SELECT count(*) FROM s),
+    'unfinished',(SELECT count(*) FROM s WHERE status='没记' OR missing)),
+    'missing_notes',(SELECT json_group_array(json_object('student',student,'time',time)) FROM s WHERE missing),
+    'report',(SELECT json_object('sessions',count(*),'attended_people',count(DISTINCT student) FILTER(WHERE instr(status,'上课')),
+    'leave_people',count(DISTINCT student) FILTER(WHERE instr(status,'请假')),
+    'noshow_people',count(DISTINCT student) FILTER(WHERE instr(status,'旷课')),
+    'unrecorded_people',count(DISTINCT student) FILTER(WHERE status='没记')) FROM s)),CASE WHEN json_array_length(?2)=0 THEN '$.trials' ELSE '$.__unused' END) FROM ctx",
+    &[&sessions,&appointments(true)?,&renew,&due,&gaps])?)
+}
+
+// Stage the whole desired set before changing any course. A one-off edit also
+// goes through validation, revision checking and the booked-slot guard.
+const STAGE: &str = "
+DROP TABLE IF EXISTS temp.before_slots;
+CREATE TEMP TABLE before_slots AS SELECT r.course,r.date,r.start,r.end,r.day,r.student,
+ EXISTS(SELECT 1 FROM booked b WHERE b.course=r.course AND b.student=r.student) recorded FROM roster r;
+DROP TABLE IF EXISTS temp.want;
+CREATE TEMP TABLE want(id,type,course,name,students,day,start,end,teacher,units,dual,note,raw);
+DROP TABLE IF EXISTS temp.report;
+CREATE TEMP TABLE report(created,updated,removed,added,kept,dropped);
+INSERT INTO report VALUES('[]','[]','[]','[]','[]','[]');
+DROP TABLE IF EXISTS temp.input;
+CREATE TEMP TABLE input(raw);
+CREATE TEMP VIEW IF NOT EXISTS newcomers AS SELECT DISTINCT j.value name FROM want w,json_each(w.students) j
+ WHERE NOT EXISTS(SELECT 1 FROM students s WHERE s.name=j.value) ORDER BY name";
+
+fn edit(action: &str) -> Reply {
+    if run("SELECT count(*) FROM ctx,json_each(body) WHERE NOT CASE action
+        WHEN 'set' THEN key IN ('rows','revision','create_students')
+        WHEN 'week-set' THEN key IN ('week','ops','revision','create_students')
+        WHEN 'add' THEN key IN ('student','name','day','start','end','teacher','units')
+        WHEN 'move' THEN key IN ('course','day','start','end','teacher')
+        WHEN 'remove' THEN key='course'
+        WHEN 'week-change' THEN key IN ('week','type','course','student','name','day','start','end','teacher','units','note')
+        ELSE 0 END")? != "0" { return bad("不认识的参数"); }
+    let weekly = action=="week-set" || action=="week-change";
+    let single = action=="week-change";
+    if action=="set" || action=="week-set" {
+        if run("SELECT json_type(body,'$.revision')='text' AND length(body->>'revision')>0
+            AND coalesce(json_type(body,'$.create_students'),'false') IN ('true','false') FROM ctx")? != "1" {
+            return bad("请检查 revision 和 create_students");
+        }
+        if run("SELECT body->>'revision'=CASE action WHEN 'set' THEN (SELECT revision FROM fixed)
+            ELSE (SELECT revision FROM week_rev) END FROM ctx")? != "1" { return conflict("课表已变动，请刷新后再试"); }
+        if run("SELECT CASE action WHEN 'set' THEN json_type(body,'$.rows')='array' AND json_array_length(body,'$.rows')<=500
+            ELSE json_type(body,'$.ops')='array' AND json_array_length(body,'$.ops')<=200 END FROM ctx")? != "1" {
+            return bad("课表格式或行数不对");
+        }
+    }
+    batch(STAGE)?;
+    if action=="set" || action=="week-set" {
+        run("INSERT INTO input SELECT CASE WHEN type='object' THEN value END FROM ctx,json_each(body,CASE action WHEN 'set' THEN '$.rows' ELSE '$.ops' END)")?;
+    } else {
+        if action=="remove" || action=="move" {
+            if run("SELECT count(*) FROM courses,ctx WHERE id=body->>'course' AND NOT removed")? != "1" { return bad("没有这节固定课"); }
+        }
+        if !weekly {
+            run("INSERT INTO input SELECT CASE WHEN action='move' AND value->>'course'=body->>'course'
+                THEN json_patch(value,json_object('day',coalesce(body->>'day',value->>'day'),'start',coalesce(body->>'start',value->>'start'),
+                'end',coalesce(body->>'end',value->>'end'),'teacher',coalesce(body->>'teacher',value->>'teacher'))) ELSE value END
+                FROM ctx,fixed,json_each(rows) WHERE action!='remove' OR value->>'course'!=body->>'course'")?;
+        }
+        if single || action=="add" {
+            run("INSERT INTO input SELECT json_set(body,'$.id','wc-'||lower(hex(randomblob(4))),
+            '$.course',CASE action WHEN 'add' THEN 'course-'||lower(hex(randomblob(3))) ELSE body->>'course' END,
+            '$.students',json(CASE json_type(body,'$.student') WHEN 'text' THEN json_array(body->>'student')
+            WHEN 'array' THEN body->>'student' ELSE '[]' END),'$.units',coalesce(body->>'units',1)) FROM ctx")?;
+        }
+    }
+    if run("SELECT count(*) FROM input WHERE raw IS NULL")? != "0" { return bad("课表格式不对"); }
+    run("WITH rows AS (SELECT raw,CASE WHEN action IN ('week-change','week-set') THEN raw->>'type' ELSE 'fixed' END k,
+        action FROM input,ctx), names AS (SELECT *,CASE WHEN k IN ('add','fixed') THEN
+        (SELECT json_group_array(trim(value)) FROM json_each(raw,'$.students')) END people FROM rows)
+        INSERT INTO want SELECT CASE k WHEN 'fixed' THEN raw->>'course' ELSE raw->>'id' END,k,
+        CASE WHEN k IN ('cancel','move') THEN raw->>'course' END,
+        CASE WHEN k IN ('add','fixed') THEN CASE WHEN action='week-set' OR (action IN ('add','week-change') AND raw->>'name' IS NULL)
+        THEN (SELECT group_concat(value,'、') FROM json_each(people)) ELSE raw->>'name' END END,people,
+        CASE WHEN k!='cancel' THEN raw->>'day' END,CASE WHEN k!='cancel' THEN raw->>'start' END,
+        CASE WHEN k!='cancel' THEN raw->>'end' END,
+        CASE WHEN k IN ('add','fixed') OR (k='move' AND action='week-change') THEN raw->>'teacher' END,
+        CASE WHEN k IN ('add','fixed') THEN raw->>'units' END,
+        CASE WHEN k IN ('add','fixed') AND json_type(raw,'$.dual')='object' THEN raw->>'dual' END,
+        CASE WHEN k!='fixed' THEN nullif(substr(raw->>'note',1,200),'') END,raw FROM names")?;
+    if run("SELECT count(*)=count(DISTINCT id) AND count(*)<=500 AND NOT EXISTS(SELECT 1 FROM want
+        WHERE typeof(id)!='text' OR length(id) NOT BETWEEN 1 AND 80 OR type IS NULL OR type NOT IN ('add','move','cancel','fixed')
+        OR (type='fixed' AND (SELECT action FROM ctx) LIKE 'week-%')) FROM want")? != "1" {
+        return bad("编号或调整类型无效");
+    }
+    let ids = run("SELECT group_concat(id,'|') FROM want")?;
+    if ids.chars().any(|c| !c.is_alphanumeric() && c!='_' && c!='-' && c!='|')
+        || run("SELECT count(*) FROM want WHERE instr(id,'|') OR instr(id,char(0))")? != "0" { return bad("编号无效"); }
+    if weekly {
+        if !single {
+            batch("UPDATE report SET dropped=(SELECT json_group_array(id) FROM want WHERE type IN ('move','cancel')
+            AND id IN (SELECT id FROM changes) AND NOT EXISTS(SELECT 1 FROM base b,ctx c WHERE b.mon=c.mon AND b.course=want.course AND NOT removed));
+            DELETE FROM want WHERE id IN (SELECT value FROM report,json_each(dropped))")?;
+        }
+        if run("SELECT count(course)=count(DISTINCT course) AND NOT EXISTS(SELECT 1 FROM want w WHERE type IN ('cancel','move')
+            AND NOT EXISTS(SELECT 1 FROM base b,ctx c WHERE b.mon=c.mon AND b.course=w.course AND NOT removed)) FROM want")? != "1" {
+            return bad("找不到课程或本周有重复调整");
+        }
+        if single {
+            if run("SELECT count(*) FROM want WHERE type='move' AND coalesce(day,start,end,teacher) IS NULL")? != "0" { return bad("没有提供改动"); }
+            run("UPDATE want SET day=coalesce(want.day,b.day),start=coalesce(want.start,b.start),end=coalesce(want.end,b.end)
+            FROM base b,ctx c WHERE b.mon=c.mon AND want.type='move' AND want.course=b.course")?;
+        }
+    }
+    if run("SELECT count(*) FROM want WHERE type!='cancel' AND NOT coalesce(
+        day IN (SELECT day FROM days) AND start GLOB '[0-2][0-9]:[0-5][0-9]' AND end GLOB '[0-2][0-9]:[0-5][0-9]'
+        AND start<end AND end<'24:00' AND (teacher IS NULL OR teacher IN (SELECT color FROM colors WHERE num>0)),0)")? != "0" {
+        return bad("星期、时间或老师设置不对");
+    }
+    if run("SELECT count(*) FROM want WHERE type IN ('add','fixed') AND NOT coalesce(
+        typeof(name)='text' AND length(trim(name))>0 AND teacher IS NOT NULL AND json_type(raw,'$.units')='integer' AND units IN (1,2)
+        AND json_type(raw,'$.students')='array' AND json_array_length(students)>0
+        AND NOT EXISTS(SELECT 1 FROM json_each(raw,'$.students') WHERE type!='text' OR length(trim(value)) NOT BETWEEN 1 AND 40 OR instr(value,char(0)))
+        AND json_array_length(students)=(SELECT count(DISTINCT value) FROM json_each(students))
+        AND (coalesce(json_type(raw,'$.dual'),'null')='null' OR (json_type(dual,'$.minutes')='integer' AND dual->>'minutes'>0
+        AND dual->>'minutes'<(substr(end,1,2)-substr(start,1,2))*60+substr(end,4)-substr(start,4)
+        AND dual->>'left' IN (SELECT color FROM colors) AND dual->>'right' IN (SELECT color FROM colors))),0)")? != "0" {
+        return bad("请检查课程名称、学生、课时和双师设置");
+    }
+    run("UPDATE report SET added=(SELECT json_group_array(name) FROM newcomers)")?;
+    if run("SELECT added!='[]' AND NOT(action IN ('set','week-set') AND coalesce(body->>'create_students',0)) FROM report,ctx")?=="1" {
+        return bad("学生不在名册");
+    }
+    run("INSERT INTO students(name,source) SELECT name,src FROM newcomers,ctx")?;
+    if weekly { return write_week(single); }
+    write_fixed(action)
+}
+
+fn booked_changed() -> Option<bool> {
+    Some(run("SELECT EXISTS(SELECT 1 FROM before_slots a WHERE recorded AND NOT EXISTS(
+    SELECT 1 FROM roster b WHERE (a.course,a.student,a.date,a.start,a.end)=(b.course,b.student,b.date,b.start,b.end)))
+    OR EXISTS(SELECT 1 FROM roster b JOIN records l ON l.course=b.course AND l.student=b.student AND l.date=b.date
+    WHERE NOT EXISTS(SELECT 1 FROM before_slots a WHERE
+    (a.course,a.student,a.date,a.start,a.end)=(b.course,b.student,b.date,b.start,b.end)))")?=="1")
+}
+
+fn write_fixed(action: &str) -> Reply {
+    run("UPDATE report SET created=(SELECT json_group_array(id) FROM want WHERE id NOT IN (SELECT id FROM courses)),
+    removed=(SELECT json_group_array(id ORDER BY id) FROM courses WHERE NOT removed AND id NOT IN (SELECT id FROM want)),
+    updated=(SELECT json_group_array(w.id) FROM want w JOIN courses c USING(id) WHERE c.removed OR
+    (c.name,json(c.students),c.day,c.start,c.end,c.teacher,c.units,json(c.dual)) IS NOT
+    (w.name,w.students,w.day,w.start,w.end,w.teacher,w.units,w.dual))")?;
+    let changed = run("SELECT created!='[]' OR removed!='[]' OR updated!='[]' FROM report")?=="1";
+    if changed {
+        batch("INSERT INTO course_versions(until_week,rows,at,source) SELECT mon,rows,now,src FROM ctx,current_rows
+        WHERE NOT EXISTS(SELECT 1 FROM course_versions WHERE until_week>=mon);
+        INSERT INTO courses(id,name,students,day,start,end,teacher,units,dual,removed,source)
+        SELECT id,name,students,w.day,start,end,teacher,units,dual,0,src FROM want w,ctx WHERE id IN
+        (SELECT value FROM report,json_each(created) UNION SELECT value FROM report,json_each(updated))
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name,students=excluded.students,day=excluded.day,
+        start=excluded.start,end=excluded.end,teacher=excluded.teacher,units=excluded.units,dual=excluded.dual,
+        removed=0,source=excluded.source;
+        UPDATE courses SET removed=1,source=(SELECT src FROM ctx) WHERE id IN (SELECT value FROM report,json_each(removed))")?;
+        if action=="move" {
+            batch("UPDATE report SET kept=(SELECT json_group_array(DISTINCT a.course) FROM before_slots a JOIN slots s USING(course)
+            WHERE recorded AND (a.day,a.start,a.end)!=(s.day,s.start,s.end)
+            AND NOT EXISTS(SELECT 1 FROM changes WHERE course=a.course));
+            INSERT INTO week_changes(week,id,type,course,day,start,end,note,source)
+            SELECT mon,'wc-'||lower(hex(randomblob(4))),'move',course,a.day,start,end,'这周已经记过课，留在原来的时间',src
+            FROM before_slots a,ctx WHERE course IN (SELECT value FROM report,json_each(kept)) GROUP BY course")?;
+        }
+        if booked_changed()? { return conflict("这节课已经记过课时，要调先撤销"); }
+        batch("DELETE FROM courses WHERE removed AND EXISTS(SELECT 1 FROM course_versions,ctx WHERE until_week=mon)
+        AND NOT EXISTS(SELECT 1 FROM course_versions v,ctx,json_each(v.rows) j WHERE v.until_week=ctx.mon AND j.value->>'id'=courses.id)
+        AND NOT EXISTS(SELECT 1 FROM ledger WHERE course=courses.id)
+        AND NOT EXISTS(SELECT 1 FROM week_changes WHERE course=courses.id);
+        DROP TABLE IF EXISTS temp.original;
+        CREATE TEMP TABLE original AS SELECT value->>'id' id,value->>'source' source,value row
+        FROM course_versions v,ctx c,json_each(v.rows) WHERE v.until_week=c.mon;
+        INSERT OR IGNORE INTO weeks SELECT date(date,'-6 days','weekday 1') FROM live,ctx WHERE date>=today")?;
+        if run("SELECT EXISTS(SELECT 1 FROM course_versions,ctx WHERE until_week=mon)
+            AND (SELECT count(*) FROM original)=(SELECT count(*) FROM courses)
+            AND NOT EXISTS(SELECT 1 FROM courses c LEFT JOIN original o USING(id) WHERE o.row IS NULL OR
+            (c.name,json(c.students),c.day,c.start,c.end,c.teacher,c.units,json(c.dual),c.removed) IS NOT
+            (o.row->>'name',json(o.row->>'students'),o.row->>'day',o.row->>'start',o.row->>'end',
+            o.row->>'teacher',o.row->>'units',json(o.row->>'dual'),o.row->>'removed'))")?=="1" {
+            batch("UPDATE courses SET source=o.source,students=o.row->>'students',dual=o.row->>'dual'
+                FROM original o WHERE o.id=courses.id;
+                DELETE FROM course_versions WHERE until_week=(SELECT mon FROM ctx)")?;
+        }
+        if collisions()? { return conflict("课程与试听重叠，请换时间或老师"); }
+    }
+    if action=="add" {
+        return ok(run("SELECT json_object('course',id,'students',json(students),'day',w.day,'start',start,'end',end,
+            'effective_from',mon) FROM want w,ctx,report WHERE id=created->>0")?);
+    }
+    if action=="remove" {
+        return ok(run("SELECT json_object('course',body->>'course','removed',json('true'),'effective_from',mon) FROM ctx")?);
+    }
+    if action=="move" {
+        return ok(run("SELECT json_object('course',id,'day',w.day,'start',start,'end',end,'teacher',teacher,
+            'changed',json(iif(updated='[]','false','true')),'effective_from',iif(updated='[]',NULL,mon),
+            'kept_this_week',json(iif(kept='[]','false','true'))) FROM want w,ctx,report WHERE id=body->>'course'")?);
+    }
+    if !changed {
+        return ok(run("SELECT json_object('changed',json('false'),'revision',revision,'added',json_array(),
+            'created',json_array(),'updated',json_array(),'removed',json_array()) FROM fixed")?);
+    }
+    ok(run("SELECT json_object('changed',json('true'),'revision',revision,'added',json(added),'created',json(created),
+        'updated',json(updated),'removed',json(removed),'effective_from',mon,'kept_this_week',json(kept))
+        FROM report,ctx,fixed")?)
+}
+
+fn write_week(single: bool) -> Reply {
+    batch("DROP TABLE IF EXISTS temp.old_ops;
+    CREATE TEMP TABLE old_ops AS SELECT * FROM changes;
+    DROP TABLE IF EXISTS temp.new_ops;
+    CREATE TEMP TABLE new_ops AS SELECT c.mon week,w.id,w.type,w.course,w.name,w.students,w.day,w.start,w.end,
+    w.teacher,w.units,w.note,w.dual,coalesce(o.source,c.src) source FROM ctx c,want w LEFT JOIN old_ops o ON
+    (w.id,w.type,w.course,w.name,w.students,w.day,w.start,w.end,w.teacher,w.units,w.note,w.dual) IS
+    (o.id,o.type,o.course,o.name,json(o.students),o.day,o.start,o.end,o.teacher,o.units,o.note,json(o.dual))")?;
+    let changed = single || run("SELECT EXISTS(SELECT 1 FROM new_ops n WHERE NOT EXISTS(SELECT 1 FROM old_ops o WHERE
+        (n.id,n.type,n.course,n.name,n.students,n.day,n.start,n.end,n.teacher,n.units,n.note,n.dual) IS
+        (o.id,o.type,o.course,o.name,json(o.students),o.day,o.start,o.end,o.teacher,o.units,o.note,json(o.dual))))
+        OR (SELECT count(*) FROM old_ops)!=(SELECT count(*) FROM new_ops)")?=="1";
+    if changed {
+        if !single { run("DELETE FROM week_changes WHERE week=(SELECT mon FROM ctx)")?; }
+        run("INSERT INTO week_changes(week,id,type,course,name,students,day,start,end,teacher,units,note,dual,source)
+            SELECT * FROM new_ops")?;
+        if booked_changed()? { return conflict("这节课已经记过课时，要调先撤销"); }
+        if collisions()? { return conflict("课程与试听重叠，请换时间或老师"); }
+    }
+    if single { return ok(run("SELECT json_object('week',week,'change',id,'type',type) FROM new_ops")?); }
+    ok(scalar("SELECT json_set(?1,'$.changed',json(?2),'$.added',json(added),'$.dropped',json(dropped)) FROM report",
+        &[&week()?,if changed { "true" } else { "false" }])?)
+}
+
+fn cancelled(first: &str,last: &str) -> Reply {
+    if scalar("SELECT date(?1,'+0 days')=?1 AND date(?2,'+0 days')=?2 AND julianday(?2)-julianday(?1) BETWEEN 0 AND 800",
+        &[first,last])? != "1" { return bad("请检查日期范围（最多 800 天）"); }
+    scalar("INSERT OR IGNORE INTO weeks SELECT week FROM week_changes WHERE type='cancel' AND week BETWEEN date(?,'-6 days') AND ?",
+        &[first,last])?;
+    ok(scalar("WITH c AS (SELECT date(b.mon,'+'||d.n||' days') date,b.day,b.start||'–'||b.end time,b.name,b.students,w.note
+    FROM base b JOIN days d USING(day) JOIN week_changes w ON w.week=b.mon AND w.course=b.course AND w.type='cancel')
+    SELECT json_object('items',json_group_array(json_object('date',date,'day',day,'time',time,'name',name,
+    'students',json(students),'note',coalesce(note,'')) ORDER BY date,time)) FROM c WHERE date BETWEEN ? AND ?",
+    &[first,last])?)
+}
+
+fn request(action: &str, query: &str, body: &str, key: &str, write: bool) -> Reply {
+    let role = scalar("SELECT role FROM phones WHERE key_hash=sha256(?) AND revoked_at IS NULL",&[key])?;
+    if role.is_empty() { return Some(error(401,"设备未配对")); }
+    if write && role!="admin" && role!="full" && role!="desktop" { return Some(error(403,"这台设备只能看")); }
+    if write && (!query.is_empty() || body.bytes().any(|b| b<32)
+        || scalar("SELECT CASE WHEN json_valid(?1) THEN json_type(?1)='object'
+        AND (SELECT count(*)=count(DISTINCT key) FROM json_each(?1)) END",&[body])? != "1") {
+        return bad("请使用一行有效 JSON");
+    }
+    run("DROP VIEW IF EXISTS temp.trial_events")?;
+    if action=="save" || action=="cancel" {
+        run("CREATE TABLE IF NOT EXISTS trial_events(revision INTEGER PRIMARY KEY,id TEXT NOT NULL,name TEXT,date TEXT,
+            start TEXT,end TEXT,teacher TEXT,memo TEXT,cancelled INTEGER,at TEXT,source TEXT)")?;
+    } else if run("SELECT count(*) FROM sqlite_master WHERE name='trial_events'")?=="0" {
+        run("CREATE TEMP VIEW IF NOT EXISTS trial_events AS SELECT NULL revision,NULL id,NULL name,NULL date,NULL start,
+            NULL end,NULL teacher,NULL memo,NULL cancelled WHERE 0")?;
+    }
+
+    ready()?;
+    let mut date = String::new();
+    let mut first = String::new();
+    let mut last = String::new();
+    if !query.is_empty() {
+        for part in query.split('&') {
+            let (name,raw) = part.split_once('=').unwrap_or(("",""));
+            let value = query_name(raw).unwrap_or_default();
+            if value.is_empty() { return bad("日期无效"); }
+            if action=="cancelled" && name=="from" && first.is_empty() { first=value; }
+            else if action=="cancelled" && name=="to" && last.is_empty() { last=value; }
+            else if ((action=="today" && name=="date") || (action=="schedule" && name=="week")) && date.is_empty() { date=value; }
+            else { return bad("请求参数不对"); }
+        }
+    }
+    scalar("WITH clock AS (SELECT date('now','+8 hours') today,strftime('%Y-%m-%dT%H:%M:%S+08:00','now','+8 hours') now),
+        params AS (SELECT CASE ?1 WHEN 'week-set' THEN ?2->>'week' WHEN 'week-change' THEN ?2->>'week'
+        WHEN 'save' THEN trim(?2->>'date') ELSE coalesce(nullif(?3,''),today) END d,* FROM clock)
+        INSERT INTO ctx SELECT ?2,CASE role WHEN 'desktop' THEN 'desktop:' ELSE 'phone:' END||no,role='view',
+        today,d,date(d,'-6 days','weekday 1'),now,?1 FROM params,phones WHERE key_hash=sha256(?4)",
+        &[action,body,&date,key])?;
+    if run("SELECT date(day,'+0 days')=day AND (action!='week-set' OR (day=mon AND mon BETWEEN '2020-01-01' AND date(today,'+731 days'))) FROM ctx")? != "1" {
+        return bad("请检查日期或周一日期");
+    }
+    run("INSERT INTO weeks SELECT mon FROM ctx")?;
+    match action {
+        "fixed" => ok(run("SELECT json_object('rows',json(rows),'revision',revision) FROM fixed")?),
+        "schedule" => ok(scalar("SELECT json_set(?,'$.trials',json(?))",&[&week()?,&appointments(false)?])?),
+        "today" => today(),
+        "cancelled" => cancelled(&first,&last),
+        "save" | "cancel" => trial(action=="cancel"),
+        _ => edit(action),
+    }
+}
+
+fn transaction(action: &str,query: &str,body: &str,key: &str,write: bool) -> Reply {
+    if run(if write { "BEGIN IMMEDIATE" } else { "BEGIN" }).is_none() { return Some(error(503,"账本忙，请重试")); }
+    super::finish(request(action,query,if write {body} else {"{}"},key,write))
+}
+
+pub fn route(method: &str,path: &str,query: &str,body: &str,key: &str) -> Reply {
+    let action = path.rsplit('/').next()?;
+    let write = !matches!(action,"schedule" | "fixed" | "today" | "cancelled");
+    if (write && method!="POST") || (!write && method!="GET") { return Some(error(405,"方法不对")); }
+    transaction(action,query,body,key,write)
+}

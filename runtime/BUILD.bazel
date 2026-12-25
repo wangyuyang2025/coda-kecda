@@ -1,0 +1,7 @@
+load("//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "lesson",
+    table_space = 16 * 1024 * 1024,
+    deps = ["//library/std"],
+)

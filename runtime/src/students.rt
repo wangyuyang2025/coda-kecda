@@ -1,0 +1,31 @@
+#![dialect(Rust)]
+use super::{scalar,error};
+
+// Re-check role and key inside the transaction, before deciding which rows are new.
+fn insert(body: &str, key: &str) -> Option<(u32,String)> {
+    let source = scalar("SELECT CASE role WHEN 'desktop' THEN 'desktop:' ELSE 'phone:' END||no FROM phones WHERE revoked_at IS NULL AND key_hash=sha256(?) AND role IN ('full','desktop','admin')", &[key])?;
+    if source.is_empty() { return Some(error(403,"设备没有写入权限")); }
+    let list = scalar("SELECT CASE WHEN json_type(?1)='object' AND (SELECT count(*) FROM json_each(?1))=1 THEN CASE json_type(?1,'$.names') WHEN 'array' THEN json_extract(?1,'$.names') WHEN 'text' THEN json_array(json_extract(?1,'$.names')) END END", &[body])?;
+    if list.is_empty() || scalar("SELECT count(*)>0 AND min(type='text' AND length(trim(value))>0 AND instr(value,char(0))=0) FROM json_each(?)",&[&list])? != "1" {
+        return Some(error(400,"请检查学生姓名"));
+    }
+    let report = scalar("WITH n AS (SELECT j.value AS name,j.key AS i,s.name IS NULL AS fresh FROM json_each(?) j LEFT JOIN students s ON s.name=j.value) SELECT json_object('added',json_group_array(DISTINCT name) FILTER(WHERE fresh),'existing',json_group_array(name ORDER BY i) FILTER(WHERE NOT fresh)) FROM n",&[&list])?;
+    scalar("INSERT INTO students(name,source) SELECT DISTINCT value,? FROM json_each(?) WHERE true ON CONFLICT(name) DO NOTHING",&[&source,&list])?;
+    if scalar("SELECT count(*) FROM json_each(?) j LEFT JOIN students s ON j.value=s.name WHERE s.name IS NULL",&[&list])? != "0" { return None; }
+    Some((200,format!("{{\"ok\":true,\"data\":{}}}",report)))
+}
+
+pub fn add(body: &str, key: &str) -> Option<(u32,String)> {
+    if body.is_empty() || body.bytes().any(|v| v<32) || scalar("SELECT json_valid(?)",&[body])? != "1" {
+        return Some(error(400,"请使用一行有效 JSON"));
+    }
+    scalar("BEGIN IMMEDIATE",&[])?;
+    let result = insert(body,key);
+    if let Some((200,_)) = &result {
+        if scalar("COMMIT",&[]).is_some() { return result; }
+        scalar("ROLLBACK",&[])?;
+        return None;
+    }
+    scalar("ROLLBACK",&[])?;
+    result
+}

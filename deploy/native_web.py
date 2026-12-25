@@ -9,17 +9,18 @@ import os
 from pathlib import Path
 import re
 import shutil
-import ssl
+import ai_api
+import qr
 import tempfile
 import threading
 import time
-from urllib.parse import urlsplit, parse_qs
+from urllib.parse import urlsplit, parse_qs, urlencode
 
-WEB = Path(__file__).resolve().parents[1] / 'mac/网页'
+WEB = Path(__file__).resolve().parents[1] / 'web'
 ROUTES = {'/':'today', '/week':'week', '/hours':'hours', '/admin':'admin'}
 ASSETS = {'/offline-sw.js':'offline-sw.js','/offline.js':'offline.js','/classroom.js':'classroom.js', '/native.js':'native.js', '/queue.js':'queue.js',
           '/app.webmanifest':'app.webmanifest', '/icon.png':'手机网页图标.png',
-          '/icon.svg':'../程序/图标.svg'}
+          '/icon.svg':'icon.svg'}
 TYPES = {'.js':'application/javascript', '.webmanifest':'application/manifest+json',
          '.png':'image/png', '.svg':'image/svg+xml'}
 ALLOWED = re.compile(r'/v1/(status|students(/(add|enroll|pause|resume|remove|rename))?|'
@@ -50,7 +51,7 @@ class Handler(BaseHTTPRequestHandler):
                 data['paired_web']=True
                 content=json.dumps(obj).encode()
                 cookie=key
-        if status==401 or getattr(self,'logout',False):
+        if (status==401 and not self.path.startswith(('/ai/','/mcp'))) or getattr(self,'logout',False):
             cookie=''
         self.send_response(status)
         if cookie is not None:
@@ -159,9 +160,6 @@ class Handler(BaseHTTPRequestHandler):
             self.headers.get('Sec-Fetch-Site')=='cross-site' and self.command!='GET' or
             self.headers.get('Transfer-Encoding') or len(self.headers.get_all('Content-Length',[]))>1):
             return self.reply(403,b'{}')
-        if self.path.startswith('/ai/') or self.path=='/openapi.json':
-            import ai_api
-            return ai_api.handle(self)
         if self.command=='POST' and self.headers.get('Origin')!=origin:
             return self.reply(403,b'{}')
         if not self.path.startswith('/') or self.path.startswith('//'):
@@ -169,8 +167,10 @@ class Handler(BaseHTTPRequestHandler):
         path=urlsplit(self.path).path
         if path in ('/favicon.ico','/apple-touch-icon.png'):
             path='/icon.png'
-        if hasattr(self.server,'lan') and path in ('/Coda-Local.crt','/lan-qr.png') and self.command=='GET':
-            return self.server.lan.asset(self,path)
+        if path in ('/mcp','/openapi.json') or path.startswith(('/ai/','/v1/ai/')):
+            return ai_api.handle(self)
+        if path=='/phone.png' and self.command=='GET' and self.server.phone_qr:
+            return self.reply(200,self.server.phone_qr,'image/png')
         if path in ROUTES and self.command=='GET':
             html = (WEB/'课堂.html').read_text().replace('@@NAV@@',
                 '<div id="workspace" data-view="'+ROUTES[path]+'"><nav class="coda-nav tabs"></nav></div>')
@@ -190,8 +190,6 @@ class Handler(BaseHTTPRequestHandler):
         if (self.headers.get('X-Coda-Web') != '1' or self.headers.get('Authorization')
                 or self.headers.get('Sec-Fetch-Site','same-origin')!='same-origin'):
             return self.reply(403,b'{}')
-        if path=='/v1/web/lan' and hasattr(self.server,'lan'):
-            return self.server.lan.handle(self)
         if path=='/v1/web/logout' and self.command=='POST':
             self.logout=True
             return self.reply(200,b'{"ok":true}')
@@ -237,6 +235,22 @@ class Handler(BaseHTTPRequestHandler):
                 headers.update({'Content-Length':str(size),'X-Sha256':sha.hexdigest()})
             else:
                 body = self.rfile.read(size) if size else None
+            # All note writes enter through this single gateway. Compare before appending.
+            if path=='/v1/records/set' and self.command=='POST':
+                stack.enter_context(self.server.notes)
+                obj=json.loads(body or b'{}')
+                if not isinstance(obj,dict):
+                    return self.reply(400,b'{}')
+                if 'expected' in obj:
+                    if not all(isinstance(obj.get(k),str) for k in ('student','date','expected','body')):
+                        return self.reply(400,b'{}')
+                    query=urlencode({k:obj[k] for k in ('student','date')})
+                    status,items=ai_api.upstream(self,headers,'records?'+query)
+                    if status!=200 or not isinstance(items,list):
+                        return self.reply(status if status!=200 else 502,b'{}')
+                    if (items[-1]['text'] if items else '')!=obj.pop('expected'):
+                        return self.reply(409,json.dumps(dict(error='上课内容已更新，请重新核对')).encode())
+                    body=json.dumps(obj,ensure_ascii=False).encode()
             conn = self.server.connect()
             stack.callback(conn.close)
             receipt_query = path == '/v1/hours/receipt'
@@ -250,7 +264,6 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/v1/status' and result.status==200:
                 obj=json.loads(raw)
                 obj['instance']=self.server.instance
-                obj['localDesktop']=hasattr(self.server,'lan')
                 raw=json.dumps(obj).encode()
             if receipt_query:
                 # history 缺少金额。沿用当前设备权限，只回传指定学生这一笔的金额。
@@ -272,19 +285,13 @@ class Handler(BaseHTTPRequestHandler):
     do_POST = do_GET
 
 
-class Pinned(http.client.HTTPSConnection):
-    def connect(self):
-        super().connect()
-        if self.sock.getpeercert(binary_form=True)!=self.pin:
-            self.close()
-            raise ssl.SSLError('课达服务证书已变更')
-
-
 def build(port,origin,spool,connect,host="127.0.0.1"):
     spool.mkdir(parents=True,exist_ok=True,mode=0o700)
     srv=ThreadingHTTPServer((host,port),Handler)
     srv.origin=origin
-    srv.instance=None
+    srv.phone_qr=qr.to_png(qr.make(origin)) if origin.startswith('https://') and len(origin)<=200 else None
+    srv.ai=ai_api.State()
+    srv.notes=threading.Lock()
     srv.spool=spool
     srv.quota=threading.Lock()
     srv.locks=[threading.Lock() for _ in range(32)]

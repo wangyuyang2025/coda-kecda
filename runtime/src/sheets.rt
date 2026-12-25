@@ -1,0 +1,459 @@
+#![dialect(Rust)]
+use super::{batch,Reply,bad,ok,scalar,error,query_name,replay};
+
+pub fn handles(p:&str)->bool {
+    matches!(p,"/v1/sheets"|"/v1/sheets/generate"|"/v1/sheets/layout"|"/v1/sheets/print"
+      |"/v1/sheets/scanfile"|"/v1/sheets/upload"|"/v1/sheets/stash"|"/v1/sheets/scanned"
+      |"/v1/sheets/review"|"/v1/sheets/ack"|"/v1/sheets/rename"|"/v1/sheets/archive"
+      |"/v1/sheets/topaper"|"/v1/sheets/commit"|"/v1/reconcile"|"/v1/reconcile/apply"|"/v1/reconcile/undo")
+}
+fn q(sql:&str)->Option<String>{scalar(sql,&[])}
+fn param(query:&str,k:&str)->Option<String>{
+    for pair in query.split('&'){
+        if let Some((a,b))=pair.split_once('=') { if a==k { return query_name(b); } }
+    }
+    Some(String::new())
+}
+pub fn route(method:&str,path:&str,query:&str,body:&str,key:&str)->Reply{
+    let op=path.rsplit('/').next()?;
+    let write=!matches!(op,"sheets"|"layout"|"print"|"scanfile"|"reconcile");
+    if (write && method!="POST") || (!write && method!="GET"){return Some(error(405,"方法不对"));}
+    if q(if write {"BEGIN IMMEDIATE"} else {"BEGIN"}).is_none(){return Some(error(503,"账本忙"));}
+    super::finish(dispatch(op,query,if write {body} else {"{}"},key,write))
+}
+fn dispatch(op:&str,query:&str,b:&str,key:&str,write:bool)->Reply{
+    if op=="scanned" && b.len()>25000000 {return Some(error(413,"识别结果过大")); }
+    let src=scalar("SELECT CASE role WHEN 'desktop' THEN 'desktop:' ELSE 'phone:' END||no FROM phones
+         WHERE key_hash=sha256(?) AND revoked_at IS NULL AND (?='read' OR role IN ('desktop','admin','full'))",
+         &[key,if write {"write"} else {"read"}])?;
+    if src.is_empty(){return Some(error(403,"没有写入权限"));}
+    if scalar("SELECT CASE WHEN json_valid(?1) THEN json_type(?1) END",&[b])?!="object" {return bad("请求无效");}
+    batch("CREATE TEMP TABLE IF NOT EXISTS sh(b,src,now,today,rid); DELETE FROM sh;
+           CREATE TEMP VIEW IF NOT EXISTS sh_live AS SELECT l.* FROM ledger l WHERE kind!='void'
+           AND NOT EXISTS(SELECT 1 FROM ledger v WHERE v.kind='void' AND v.target=l.id)")?;
+    scalar("INSERT INTO sh SELECT ?1,?2,strftime('%Y-%m-%dT%H:%M:%f+08:00','now','+8 hours'),date('now','+8 hours'),?1->>'reviewId'", &[b,&src])?;
+    if !matches!(op,"layout"|"print"|"scanfile"|"generate"|"reconcile"|"apply"|"undo"){
+        batch("CREATE TEMP TABLE IF NOT EXISTS sh_names(old PRIMARY KEY,new); DELETE FROM sh_names;
+          INSERT OR REPLACE INTO sh_names SELECT raw->>'from_student',student FROM ledger
+          WHERE json_valid(raw) AND json_type(raw,'$.from_student')='text' AND raw->>'from_student' NOT IN ('',student) ORDER BY seq")?;
+        if q("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='note_aliases'")?=="1" {
+            q("INSERT OR IGNORE INTO sh_names SELECT substr(x.source_key,instr(x.source_key,'|')+1),n.student
+             FROM note_aliases x JOIN notes n ON n.id=x.note_id WHERE substr(x.source_key,instr(x.source_key,'|')+1) NOT IN ('',n.student) ORDER BY x.rowid")?;
+        }
+    }
+    match op {
+        "reconcile"|"apply"|"undo"=>reconcile(op),
+        "generate"=>generate(),
+        "layout"|"print"|"scanfile"=>readfile(op,query),
+        "stash"|"upload"=>stash(op),
+        "scanned"=>scan(),
+        "sheets"=>ok(list()?),
+        _=>review(op),
+    }
+}
+
+// Reconstruct negative balances using the same function as GET hours/balance.
+const REASONS:&str="
+CREATE TEMP VIEW IF NOT EXISTS sh_clean AS
+ SELECT l.* FROM ledger l WHERE NOT (kind='void' AND coalesce(iif(json_valid(raw),raw->>'reconcileUndo',0),0))
+ AND NOT EXISTS(SELECT 1 FROM ledger v WHERE v.kind='void' AND v.target=l.id AND iif(json_valid(v.raw),v.raw->>'reconcileUndo',0));
+CREATE TEMP VIEW IF NOT EXISTS sh_missing AS
+ SELECT l.*,v.seq vseq FROM sh_clean l JOIN sh_clean v ON v.target=l.id AND v.kind='void'
+ WHERE l.kind IN ('opening','payment') AND NOT EXISTS(SELECT 1 FROM sh_live x WHERE x.student=l.student AND x.kind=l.kind
+ AND coalesce(julianday(x.created_at)>=julianday(v.created_at),x.seq>v.seq));
+CREATE TEMP VIEW IF NOT EXISTS sh_dup AS
+ SELECT a.* FROM sh_live a JOIN sh_live z ON a.student=z.student AND a.date=z.date AND a.id<>z.id
+ WHERE a.kind IN ('lesson','noshow') AND z.kind IN ('lesson','noshow') AND a.delta<0 AND z.delta<0
+ AND (length(coalesce(a.time,''))<>11 OR length(coalesce(z.time,''))<>11 OR
+ (substr(a.time,1,5)<substr(z.time,7) AND substr(z.time,1,5)<substr(a.time,7)));
+CREATE TEMP TABLE IF NOT EXISTS sh_need(student PRIMARY KEY,bal,paused,reason,fix,tid);
+DELETE FROM sh_need";
+fn reconcile(op:&str)->Reply{
+    batch(REASONS)?;
+    let bal=replay::balances(&q(&replay::SNAPSHOT.replace("(?='' OR s.name=?)","1"))?,false)?;
+    scalar("WITH a AS (SELECT value->>'student' n, value->>'paused' IS NOT NULL p,
+      coalesce(value->>'remaining',(SELECT sum(delta) FROM sh_live WHERE student=value->>'student'
+        HAVING count(*) FILTER(WHERE kind IN ('lesson','noshow'))>0)) b FROM json_each(?)),
+      r AS (SELECT *,CASE WHEN EXISTS(SELECT 1 FROM sh_missing WHERE student=n) THEN 1
+        WHEN NOT EXISTS(SELECT 1 FROM sh_clean WHERE student=n AND kind='opening') THEN 2
+        WHEN EXISTS(SELECT 1 FROM sh_dup WHERE student=n) THEN 3 ELSE 4 END k FROM a WHERE b<0)
+      INSERT INTO sh_need SELECT n,b,p,CASE k WHEN 1 THEN '撤销后没补记' WHEN 2 THEN '没登记起点'
+        WHEN 3 THEN '疑似同一节重复记账' ELSE '有起点真欠课' END,
+        CASE k WHEN 1 THEN 'restore' WHEN 2 THEN 'set_start' WHEN 3 THEN 'void_duplicate' END,
+        CASE k WHEN 1 THEN (SELECT id FROM sh_missing WHERE student=n ORDER BY vseq DESC LIMIT 1)
+        WHEN 3 THEN (SELECT id FROM sh_dup WHERE student=n ORDER BY julianday(created_at) DESC,seq DESC LIMIT 1) END
+        FROM r ORDER BY k,b,n",&[&bal])?;
+    if op=="reconcile"{
+        return ok(q("WITH done AS (SELECT l.*,l.raw->>'reconcile' fix FROM ledger l
+         WHERE iif(json_valid(l.raw),l.raw->>'reconcile',NULL) IS NOT NULL
+         AND NOT EXISTS(SELECT 1 FROM ledger v WHERE (v.kind='void' AND v.target=l.id) OR iif(json_valid(v.raw),v.raw->>'reconcileRedoOf',NULL)=l.id)
+         ORDER BY seq DESC LIMIT 30)
+         SELECT json_object('total',count(*),'items',json_group_array(json_object('student',student,'balance',bal,
+         'paused',json(iif(paused,'true','false')),'reason',reason,'detail',CASE
+         WHEN fix='restore' THEN (SELECT printf('%s 那条%s %+d 节在 %s 撤销了，之后没再记。补回后余额 %d → %d。',strftime('%m/%d',l.date),
+           iif(l.kind='opening','起点','缴费'),l.delta,strftime('%m/%d',v.date),bal,bal+l.delta)
+           FROM sh_missing l JOIN ledger v ON l.vseq=v.seq WHERE l.id=tid ORDER BY v.seq DESC LIMIT 1)
+         WHEN fix='set_start' THEN printf('账上从来没有起点，只记了 %d 节上课，所以显示欠 %d 节。填截至哪天还剩几节就对了。',
+           (SELECT count(*) FROM sh_live WHERE student=sh_need.student AND kind IN ('lesson','noshow') AND delta<0),-bal)
+         WHEN fix='void_duplicate' THEN (SELECT printf('%s 记了两条：%s 和 %s，时间重叠。真是同一节就撤销后记的那条（%s），余额 %d → %d。',
+           strftime('%m/%d',l.date),coalesce(z.time,'没写时间'),coalesce(l.time,'没写时间'),coalesce(l.time,'没写时间'),bal,bal-l.delta)
+           FROM sh_dup l JOIN sh_dup z ON z.student=l.student AND z.date=l.date AND z.id!=l.id
+           WHERE l.id=tid AND (length(coalesce(l.time,''))!=11 OR length(coalesce(z.time,''))!=11 OR
+           (substr(l.time,1,5)<substr(z.time,7) AND substr(z.time,1,5)<substr(l.time,7))) ORDER BY z.seq LIMIT 1)
+         ELSE (SELECT printf('起点 %d 节、缴费 %d 节，已扣到欠 %d 节。账没毛病，该续费了。',
+           sum(delta) FILTER(WHERE kind='opening'),sum(delta) FILTER(WHERE kind='payment'),-bal)
+           FROM sh_live WHERE student=sh_need.student) END,
+         'fixes',json(iif(fix IS NULL,'[]',json_array(fix))))),'done',(SELECT json_group_array(json_object(
+         'student',student,'fix',fix,'word',CASE fix WHEN 'restore' THEN '补回' WHEN 'set_start' THEN '填起点' ELSE '撤销重复' END,
+         'ids',json_array(id),'at',coalesce(created_at,''),'note',coalesce(note,''))) FROM done)) FROM sh_need")?);
+    }
+    if q("SELECT json_type(b,'$.confirm') FROM sh")?!="true"{return bad("理账写账要老师点确认");}
+    let seq=q("SELECT coalesce(max(seq),0) FROM ledger")?;
+    if op=="undo" {
+        if q("SELECT json_type(b,'$.ids')='array' AND json_array_length(b,'$.ids')>0 AND NOT EXISTS(
+            SELECT 1 FROM json_each(b,'$.ids') i LEFT JOIN ledger l ON l.id=i.value
+            WHERE i.type!='text' OR l.student IS NOT (b->>'student') OR iif(json_valid(l.raw),l.raw->>'reconcile',NULL) IS NULL
+            OR EXISTS(SELECT 1 FROM ledger v WHERE v.target=l.id OR iif(json_valid(v.raw),v.raw->>'reconcileRedoOf',NULL)=l.id)) FROM sh")?!="1"{
+            return bad("不是这位学生的理账记录或已撤销");
+        }
+        q("INSERT INTO ledger(id,student,kind,date,units,delta,time,course,teacher,note,target,created_at,sort_ts,source,raw,money)
+         SELECT iif(l.kind='void','redo-','void-')||lower(hex(randomblob(16))),l.student,
+         iif(l.kind='void',x.kind,'void'),coalesce(x.date,today),x.units,coalesce(x.delta,-l.delta),x.time,x.course,x.teacher,
+         iif(l.kind='void','撤销理账，重新记上：'||coalesce(x.note,''),'撤销理账'),iif(l.kind='void',NULL,l.id),now,
+         strftime('%Y-%m-%dT%H:%M:%f000',now),src,iif(l.kind='void',json_object('reconcileRedoOf',l.id),json_object('reconcileUndo',json('true'))),x.money
+         FROM sh JOIN ledger l ON l.id IN (SELECT value FROM json_each(b,'$.ids')) LEFT JOIN ledger x ON x.id=l.target AND l.kind='void'")?;
+    } else {
+        let fix=q("SELECT fix FROM sh_need,sh WHERE student=b->>'student' AND fix=b->>'fix'")?;
+        if fix.is_empty(){return bad("请核对余额和修复原因");}
+        if fix=="set_start"{
+            if q("SELECT date(b->>'date','+0 days')=b->>'date' AND b->>'date' BETWEEN
+             (SELECT min(date) FROM ledger WHERE student=b->>'student' AND kind!='void') AND today
+             AND json_type(b,'$.remaining')='integer' AND b->>'remaining' BETWEEN -500 AND 500 FROM sh")?!="1"{return bad("日期或剩余节数不对");}
+            let target=q("SELECT b->>'remaining' FROM sh")?.parse::<i64>().ok()?;
+            let prefix=q("SELECT coalesce(group_concat(seq||' '||CASE kind WHEN 'payment' THEN 2 WHEN 'lesson' THEN 3 WHEN 'leave' THEN 4 WHEN 'noshow' THEN 5 ELSE 6 END||' '||delta||' '||coalesce(units,0)||' 0',' ' ORDER BY date,sort_ts,seq),'') FROM sh_live,sh WHERE student=b->>'student' AND date<=b->>'date'")?;
+            let mut lo:i64=-5000;
+            let mut hi:i64=5000;
+            while lo<hi{
+                let m=lo+(hi-lo)/2;
+                let s=replay::dispatch(&format!("ledger {} 9223372036854775807 1 {} 0 0",prefix,m))?;
+                let rem=s.split_whitespace().nth(9)?.parse::<i64>().ok()?;
+                if rem>=target {hi=m;} else {lo=m+1;}
+            }
+            scalar("INSERT INTO ledger(id,student,kind,date,delta,note,created_at,sort_ts,source,raw)
+             SELECT 'restart-'||lower(hex(randomblob(6))),b->>'student','opening',b->>'date',CAST(? AS INTEGER),
+             '理账填起点：截至 '||(b->>'date')||' 剩 '||(b->>'remaining')||' 节',now,strftime('%Y-%m-%dT%H:%M:%f000',now),src,json_object('reconcile','set_start') FROM sh",&[&lo.to_string()])?;
+        } else {
+            q("INSERT INTO ledger(id,student,kind,date,delta,units,target,note,created_at,sort_ts,source,raw,money)
+             SELECT (CASE WHEN fix='void_duplicate' THEN 'void-' WHEN l.id LIKE 'restart-%' THEN 'restart-' WHEN l.id LIKE 'paper-%' THEN 'paper-' ELSE 'restore-' END)||lower(hex(randomblob(12))),
+             l.student,iif(fix='restore',l.kind,'void'),iif(fix='restore',l.date,today),iif(fix='restore',delta,-delta),
+             iif(fix='restore',units,NULL),iif(fix='restore',NULL,l.id),iif(fix='restore','理账补回：'||coalesce(note,''),'理账：撤销重复记的这一节'),
+             now,strftime('%Y-%m-%dT%H:%M:%f000',now),src,json_object('reconcile',fix),iif(fix='restore',money,NULL)
+             FROM sh,sh_need n JOIN ledger l ON n.tid=l.id WHERE n.student=b->>'student'")?;
+        }
+    }
+    ok(scalar("SELECT json_object('ok',json('true'),'ids',json_group_array(id)) FROM ledger WHERE seq>?", &[&seq])?)
+}
+
+fn template(id:&str)->Option<String>{
+    scalar("SELECT b64decode(evidence_get(sha256,'json')) FROM evidence_names WHERE kind='sheet_template' AND name=?",&[id])
+}
+fn link_file(sha:&str,kind:&str,ext:&str,size:&str,name:&str,info:&str)->Option<()>{
+    if sha.len()!=64 {return None;}
+    scalar("INSERT OR IGNORE INTO evidence(sha256,kind,ext,size,original_name,added_at,source) SELECT ?,?,?,?,?,now,src FROM sh",&[sha,kind,ext,size,name])?;
+    scalar("INSERT OR IGNORE INTO evidence_names(sha256,kind,name,info,at,source) SELECT ?,?,?,?,now,src FROM sh",&[sha,kind,name,info])?;
+    if scalar("SELECT sha256 FROM evidence_names WHERE kind=? AND name=?",&[kind,name])?!=sha{return None;}
+    Some(())
+}
+fn generate()->Reply{
+    let mon=q("WITH x AS (SELECT coalesce(nullif(b->>'week',''),today) d FROM sh) SELECT date(d,'-6 days','weekday 1') FROM x WHERE date(d,'+0 days')=d")?;
+    if mon.is_empty(){return bad("日期不对");}
+    let rows=scalar("WITH old AS (SELECT rows FROM course_versions WHERE until_week>?1 ORDER BY until_week LIMIT 1),
+      base AS (SELECT id,day,start,end,students,teacher,units,dual,rowid AS ord FROM courses WHERE removed=0 AND NOT EXISTS(SELECT 1 FROM old)
+      UNION ALL SELECT value->>'id',value->>'day',value->>'start',value->>'end',value->>'students',value->>'teacher',
+        value->>'units',value->>'dual',coalesce((SELECT rowid FROM courses WHERE id=value->>'id'),1000000+key)
+        FROM old,json_each(rows) WHERE NOT coalesce(value->>'removed',0)),
+      slots AS (SELECT t.id,coalesce(c.day,t.day) d,coalesce(c.start,t.start) a,coalesce(c.end,t.end) z,t.students,t.teacher,t.units,t.dual,t.ord
+       FROM base t LEFT JOIN week_changes c ON c.rowid=(SELECT max(rowid) FROM week_changes WHERE week=?1 AND course=t.id AND type='move')
+       WHERE NOT EXISTS(SELECT 1 FROM week_changes WHERE week=?1 AND course=t.id AND type='cancel')
+       UNION ALL SELECT id,day,start,end,students,teacher,units,dual,rowid+2000000 FROM week_changes WHERE week=?1 AND type='add')
+      SELECT json_group_array(json_object('course',s.id,'date',date(?1,'+'||(instr('一二三四五六日',substr(d,2,1))-1)||' days'),
+       'day',d,'time',a||'–'||z,'name',j.value,'units',coalesce(units,1),'teacher',teacher,'dual',json(dual))
+       ORDER BY instr('一二三四五六日',substr(d,2,1)),a,ord,j.key) FROM slots s,json_each(s.students) j",&[&mon])?;
+    if scalar("SELECT json_array_length(?) BETWEEN 1 AND 64",&[&rows])?!="1"{return bad("请确认本周课程为 1 至 64 行");}
+    let m=scalar("SELECT sheet_layout(?,?)",&[&mon,&rows])?;
+    if m.is_empty(){return bad("请核对课程编号和行数");}
+    let id=scalar("SELECT ?->>'id'",&[&m])?;
+    if scalar("SELECT count(*) FROM evidence_names WHERE kind='sheet_template' AND name=?",&[&id])?=="0"{
+        let sha=scalar("SELECT evidence_put(b64encode(?),'json')",&[&m])?;
+        let info=scalar("SELECT json_object('week',?,'rows',json_array_length(?))",&[&mon,&rows])?;
+        link_file(&sha,"sheet_template","json",&m.len().to_string(),&id,&info)?;
+    }
+    ok(scalar("SELECT json_object('id',?1->>'id','filename',?1->>'filename','rows',json_array_length(?1,'$.rows'))",&[&m])?)
+}
+fn readfile(op:&str,query:&str)->Reply{
+    if op=="scanfile"{
+        let name=param(query,"name")?;
+        let raw=scalar("SELECT (CASE ext WHEN 'png' THEN 'image/png' WHEN 'jpg' THEN 'image/jpeg' WHEN 'pdf' THEN 'application/pdf' ELSE 'image/heic' END)||':'||evidence_get(sha256,ext)
+         FROM evidence_names JOIN evidence USING(sha256) WHERE evidence_names.kind='sheet_scan' AND name=?",&[&name])?;
+        if raw.is_empty(){return Some(error(404,"找不到扫描件"));}
+        if raw.starts_with("image/heic:"){return bad("这台电脑打不开 HEIC 照片，请存成 JPG 再导入");}
+        return Some((200,format!("@bytes:{}",raw)));
+    }
+    let id=param(query,"id")?;
+    if id.len()!=10 || !id.bytes().all(|x| x.is_ascii_hexdigit()){return bad("表单编号不对");}
+    let m=template(&id)?;
+    if m.is_empty(){return Some(error(404,"找不到这张签课表"));}
+    if op=="layout"{return ok(scalar("SELECT json_object('cells',json(?->'cells'))",&[&m])?);}
+    let data=scalar("SELECT b64encode(sheet_html(?,?))",&[&m,&param(query,"lang")?])?;
+    Some((200,format!("@bytes:text/html; charset=utf-8:{}",data)))
+}
+fn stash(op:&str)->Reply{
+    let info=q("SELECT sheet_info(b->>'filename',b->>'data') FROM sh WHERE json_type(b,'$.filename')='text' AND json_type(b,'$.data')='text'
+        AND b->>'filename' NOT GLOB '.*' AND instr(b->>'filename','/')=0 AND instr(b->>'filename',char(92))=0")?;
+    if info.is_empty(){return bad("文件内容和扩展名对不上");}
+    let size=scalar("SELECT ?1->>'size' WHERE ?1->>'size' BETWEEN 1001 AND 31457280",&[&info])?;
+    if size.is_empty(){return bad("文件过小或超过 30MB");}
+    let ext=scalar("SELECT ?->>'ext'",&[&info])?;
+    let mut pages=String::new();
+    if op=="upload"{
+        pages=scalar("WITH layouts AS (SELECT json_group_object(name,json_extract(b64decode(evidence_get(sha256,'json')),'$.cells')) a
+            FROM evidence_names WHERE kind='sheet_template') SELECT sheet_measure(b->>'data',?,a) FROM sh,layouts",&[&ext])?;
+        if pages.is_empty(){return bad("当前未连接扫描识别工具或照片无法识别");}
+        if scalar("SELECT count(*) FROM json_each(?) j JOIN evidence_names e ON e.kind='sheet_template' AND e.name=j.value->>'token'
+         WHERE json_type(j.value,'$.cells')='array'",&[&pages])?=="0"{return bad("没有识别到签课表");}
+    }
+    let sha=scalar("SELECT evidence_put(b->>'data',?) FROM sh",&[&ext])?;
+    let mut name=scalar("SELECT coalesce((SELECT name FROM evidence_names WHERE kind='sheet_scan' AND sha256=?1 ORDER BY id LIMIT 1),
+        strftime('%Y%m%d_%H%M%S_',now,'+8 hours')||substr(b->>'filename',1,120)) FROM sh",&[&sha])?;
+    let mut count=1;
+    let base=name.clone();
+    while scalar("SELECT count(*) FROM evidence_names WHERE name=? AND kind='sheet_scan' AND sha256!=?",&[&name,&sha])?!="0"{
+        count+=1;
+        let (stem,suffix)=base.rsplit_once('.')?;
+        name=format!("{}_{}.{}",stem,count,suffix);
+    }
+    link_file(&sha,"sheet_scan",&ext,&size,&name,&q("SELECT json_object('filename',b->>'filename') FROM sh")?)?;
+    if op=="upload" {
+        let mut output=scalar("SELECT json_object('pages',json_array_length(?),'sheets',json_array(),'skipped',json_array())",&[&pages])?;
+        let count=scalar("SELECT json_array_length(?)",&[&pages])?.parse::<usize>().ok()?;
+        let mut accepted=0;
+        for page in 0..count {
+            scalar("UPDATE sh SET b=json_object('file',?,'page',CAST(? AS INTEGER),'result',json_extract(?,?))",
+              &[&name,&page.to_string(),&pages,&format!("$[{}]",page)])?;
+            let (code,result)=scan()?;
+            if code==200 {
+                output=scalar("SELECT json_insert(?,'$.sheets[#]',json_extract(?,'$.data.sheets[0]'))",&[&output,&result])?;
+                accepted+=1;
+            } else {
+                output=scalar("SELECT json_insert(?,'$.skipped[#]',json_object('page',CAST(? AS INTEGER),'reason',?->>'error'))",
+                 &[&output,&(page+1).to_string(),&result])?;
+            }
+        }
+        if accepted==0{return bad("扫描件没有可识别的签课表");}
+        return ok(output);
+    }
+    let rid=q("SELECT sheet_page(b->>'data',0) FROM sh")?;
+    let cache=if scalar("SELECT state FROM sheet_review_state WHERE review_id=?",&[&rid])?=="pending"{view(&rid,true)?}else{"null".to_string()};
+    ok(scalar("SELECT json_object('file',?,'cached',json(?))",&[&name,&cache])?)
+}
+fn scan()->Reply{
+    let scan_sha=q("SELECT sha256 FROM evidence_names,sh WHERE kind='sheet_scan' AND name=b->>'file' AND
+      coalesce(json_type(b,'$.page'),'integer')='integer' AND coalesce(b->>'page',0) BETWEEN 0 AND 500 AND json_type(b,'$.result.cells')='array'")?;
+    if scan_sha.is_empty(){return bad("请检查照片和页码");}
+    let rid=scalar("SELECT sheet_page(evidence_get(sha256,ext),coalesce(b->>'page',0)) FROM evidence,sh WHERE sha256=?",&[&scan_sha])?;
+    let state=scalar("SELECT state FROM sheet_review_state WHERE review_id=?",&[&rid])?;
+    if state.is_empty(){
+        let m=template(&q("SELECT b->>'$.result.token' FROM sh")?)?;
+        if m.is_empty(){return bad("没有找到表单");}
+        let shifts=scalar("SELECT sheet_optical(?,b->'result') FROM sh",&[&m])?;
+        if shifts.is_empty() || scalar("SELECT json_array_length(?)>0.3*json_array_length(?,'$.rows')",&[&shifts,&m])?=="1"{return bad("识别格子不匹配或偏移过大");}
+        let rows=scalar("WITH cells AS (SELECT value c FROM sh,json_each(b,'$.result.cells')),
+         m AS (SELECT value->'entry' e,value->>'$.entry.id' i FROM json_each(?1,'$.rows')),
+         marks AS (SELECT e,i,coalesce(s.c->>'ink',0) a,coalesce(l.c->>'ink',0) z,
+          s.c->>'image' img,v.c->>'image' lmg,i IN (SELECT value FROM json_each(?2)) miss
+          FROM m LEFT JOIN cells s ON s.c->>'id'=i||'/sign' LEFT JOIN cells l ON l.c->>'id'=i||'/leave'
+          LEFT JOIN cells v ON v.c->>'id'=i||'/leaveview')
+         SELECT json_group_array(json_object('entry',json(e),'status',CASE WHEN miss OR (a>.003)=(z>.025) THEN '待确认'
+          WHEN a>.003 THEN '上课' ELSE '请假' END,'reason',CASE WHEN miss THEN '这一行没完全对准' WHEN a>.003 AND z>.025 THEN '签字和请假均有笔迹，请核对'
+          WHEN a>.003 THEN '请核对签字' WHEN z>.025 THEN '请核对请假勾选' ELSE '未检测到明确笔迹' END,
+          'signatureInk',a,'leaveInk',z,'imageSha',iif(length(img)>22,evidence_put(substr(img,23),'png'),NULL),
+          'leaveImageSha',iif(length(lmg)>22,evidence_put(substr(lmg,23),'png'),NULL))) FROM marks",&[&m,&shifts])?;
+        for (field,kind) in [("imageSha","sign_crop"),("leaveImageSha","leave_crop")]{
+            let hashes=scalar("SELECT group_concat(value->>?2,',') FROM json_each(?1)",&[&rows,field])?;
+            for h in hashes.split(','){
+                if h.is_empty(){continue;}
+                if h.len()!=64{return None;}
+                let size=scalar("WITH x AS (SELECT evidence_get(?,'png') i) SELECT length(i)/4*3-(length(i)-length(rtrim(i,'='))) FROM x",&[h])?;
+                link_file(h,kind,"png",&size,&format!("{}.png",&h[..32]),"{}")?;
+            }
+        }
+        scalar("INSERT INTO sheet_reviews(review_id,sheet_id,week,source_file,page,scan_sha,data,created_at,source)
+         SELECT ?1,?2->>'id',?2->>'week',b->>'file',coalesce(b->>'page',0),?3,
+         json_object('reviewId',?1,'sheetId',?2->>'id','week',?2->>'week','sourceFile',b->>'file','page',coalesce(b->>'page',0),'rows',json(?4)),now,src FROM sh",
+         &[&rid,&m,&scan_sha,&rows])?;
+    }
+    if state!="pending"{
+        scalar("INSERT INTO sheet_review_state(review_id,state,updated_at,seq) SELECT ?,'pending',now,1 FROM sh WHERE true
+         ON CONFLICT(review_id) DO UPDATE SET state='pending',updated_at=excluded.updated_at,seq=seq+1",&[&rid])?;
+        event(&rid,if state.is_empty(){"scanned"}else{"reimport"},"{}")?;
+    }
+    if state.is_empty(){
+        scalar("WITH matches AS (SELECT j.value v,r.scan_sha,r.page,r.sheet_id FROM sheet_reviews r,json_each(?1,'$.rows') j
+          WHERE review_id=?2 AND j.value->>'match'='一致' AND j.value->>'status'='上课' AND j.value->>'imageSha' IS NOT NULL
+          AND j.value->>'txId' NOT LIKE 'sign-%' AND NOT EXISTS(SELECT 1 FROM evidence_links WHERE role='sign' AND tx_id=j.value->>'txId')),
+          links AS (SELECT *,v->>'imageSha' h,'sign' role FROM matches UNION ALL SELECT *,scan_sha,'scan' FROM matches)
+          INSERT OR IGNORE INTO evidence_links(tx_id,sha256,role,sheet_id,page,row_id,at,source)
+          SELECT v->>'txId',h,role,sheet_id,page,v->>'$.entry.id',now,src FROM links,sh",&[&view(&rid,false)?,&rid])?;
+    }
+    ok(scalar("SELECT json_object('sheets',json_array(json(?)),'skipped',json_array(),'pages',1)",&[&view(&rid,true)?])?)
+}
+fn event(rid:&str,action:&str,detail:&str)->Option<String>{
+    scalar("INSERT INTO sheet_review_events(review_id,action,detail,at,source) SELECT ?,?,?,now,src FROM sh",&[rid,action,detail])
+}
+
+fn view(rid:&str,images:bool)->Option<String>{
+    scalar("WITH x AS (SELECT data,acked,names,state FROM sheet_reviews JOIN sheet_review_state USING(review_id) WHERE review_id=?1),
+      chain(first,last) AS (SELECT old,new FROM sh_names WHERE old NOT IN (SELECT name FROM students)
+        UNION SELECT first,new FROM chain JOIN sh_names ON old=last WHERE last NOT IN (SELECT name FROM students)),
+      a0 AS (SELECT j.value r,j.value->'entry' e,j.value->>'$.entry.id' i,coalesce((SELECT value FROM json_each(names)
+       WHERE key=j.value->>'$.entry.name'),j.value->>'$.entry.name') oldname,j.value->>'$.entry.date' d,replace(j.value->>'$.entry.time','–','-') t,
+       j.value->>'$.entry.id' IN (SELECT value FROM json_each(acked)) ack FROM x,json_each(data,'$.rows') j),
+      a AS (SELECT a0.*,coalesce((SELECT last FROM chain WHERE first=oldname AND last IN (SELECT name FROM students)),oldname) n FROM a0),
+      c AS (SELECT a.*,(SELECT l.id FROM sh_live l WHERE l.student=n AND l.date=d AND l.kind IN ('lesson','noshow','leave')
+       AND (length(coalesce(l.time,''))!=11 OR length(coalesce(t,''))!=11 OR
+        (substr(l.time,1,5)<substr(t,7) AND substr(t,1,5)<substr(l.time,7))) ORDER BY seq LIMIT 1) tid,
+       EXISTS(SELECT 1 FROM sh_live l WHERE l.student=n AND l.kind='opening' AND
+        (d<l.date OR (d=l.date AND (l.id LIKE 'restart-%' OR l.id LIKE 'paper-%')))) covered,
+       EXISTS(SELECT 1 FROM packages p WHERE p.student=n AND d BETWEEN p.start AND p.end) pkg,
+       EXISTS(SELECT 1 FROM week_changes w WHERE w.type='cancel' AND w.course=e->>'course'
+         AND w.week=date(d,'-6 days','weekday 1')) stopped FROM a),
+      m AS (SELECT c.*,l.kind k,tid IS NOT NULL OR covered booked,
+       CASE WHEN stopped AND NOT covered AND tid IS NULL THEN '停课'
+       WHEN covered AND tid IS NULL OR tid LIKE 'sign-%' THEN '一致'
+       WHEN tid IS NOT NULL THEN CASE WHEN r->>'status'='上课' AND l.kind!='lesson' OR r->>'status'='请假' AND l.kind!='leave'
+         OR r->>'reason'='未检测到明确笔迹' AND l.kind='lesson' THEN '对不上' ELSE '一致' END
+       WHEN pkg AND r->>'status'='上课' THEN '课包' WHEN r->>'status' IN ('上课','请假') THEN '纸有账无'
+       WHEN r->>'reason'='未检测到明确笔迹' THEN '都没有' ELSE '没认清' END cmp FROM c LEFT JOIN ledger l ON l.id=tid),
+      z AS (SELECT *,cmp IN ('纸有账无','对不上','没认清') AND NOT ack ask FROM m)
+      SELECT json_set(data,'$.state',state,'$.acked',json(acked),'$.booked',(SELECT count(*) FROM z WHERE booked),
+       '$.ask',(SELECT count(*) FROM z WHERE ask),'$.rows',(SELECT json_group_array(json_set(iif(oldname=n,r,json_set(r,'$.entry.renamedFrom',oldname)),
+       '$.entry.name',n,'$.booked',json(iif(booked,'true','false')),'$.match',cmp,'$.ask',json(iif(ask,'true','false')),
+       '$.acked',json(iif(ack,'true','false')),'$.unknown',json(iif(NOT booked AND NOT EXISTS(SELECT 1 FROM students WHERE name=n),'true','false')),
+       '$.ledgerKind',k,'$.txId',tid,'$.status',iif(cmp='停课','停课',r->>'status'),
+       '$.image',iif(?2='1' AND r->>'imageSha' IS NOT NULL,'data:image/png;base64,'||evidence_get(r->>'imageSha','png'),''),
+       '$.leaveImage',iif(?2='1' AND r->>'leaveImageSha' IS NOT NULL,'data:image/png;base64,'||evidence_get(r->>'leaveImageSha','png'),''))) FROM z)) FROM x",
+       &[rid,if images{"1"}else{"0"}])
+}
+fn list()->Option<String>{
+    let mut items=String::from("[]");
+    let ids=q("SELECT group_concat(review_id,',' ORDER BY created_at DESC,r.rowid DESC) FROM sheet_reviews r JOIN sheet_review_state USING(review_id) WHERE state='pending'")?;
+    for rid in ids.split(','){
+        if rid.is_empty(){continue;}
+        let v=view(rid,false)?;
+        items=scalar("SELECT iif(?2->>'ask'>0,json_insert(?1,'$[#]',json_object('reviewId',?2->>'reviewId','week',?2->>'week',
+         'sourceFile',?2->>'sourceFile','rows',json_array_length(?2,'$.rows'),'left',?2->>'ask')),?1)",&[&items,&v])?;
+    }
+    scalar("WITH p AS (SELECT name,coalesce(info->>'made',at) made,info FROM evidence_names WHERE kind='sheet_template' ORDER BY made DESC,id DESC LIMIT 40)
+        SELECT json_object('pending',json(?),'printed',json_group_array(json_object('id',name,'filename','签课表_'||(info->>'week')||'_'||name||'.pdf',
+         'week',info->>'week','title','','rows',info->>'rows','made',strftime('%m/%d %H:%M',made,'+8 hours')))) FROM p",&[&items])
+}
+fn review(op:&str)->Reply{
+    let rid=q("SELECT rid FROM sh")?;
+    if rid.len()!=64||!rid.bytes().all(|x| x.is_ascii_hexdigit()){return bad("核对记录无效");}
+    let state=scalar("SELECT state FROM sheet_review_state WHERE review_id=?",&[&rid])?;
+    if state.is_empty(){return bad("找不到这次识别结果");}
+    if op=="review"{return ok(view(&rid,true)?);}
+    if op=="rename"{
+        if q("SELECT length(trim(b->>'from'))>0 AND NOT EXISTS(SELECT 1 FROM students WHERE name=trim(b->>'from'))
+           AND EXISTS(SELECT 1 FROM students WHERE name=trim(b->>'to')) FROM sh")?!="1"{return bad("请检查原名和新名字");}
+        batch("CREATE TEMP TABLE IF NOT EXISTS sh_ren AS SELECT NULL id,NULL k WHERE 0; DELETE FROM sh_ren;
+          INSERT INTO sh_ren SELECT review_id,j.value->>'$.entry.name' FROM sheet_reviews JOIN sheet_review_state USING(review_id),sh,json_each(data,'$.rows') j
+          WHERE state='pending' AND coalesce((SELECT value FROM json_each(names) WHERE key=j.value->>'$.entry.name'),j.value->>'$.entry.name')=trim(b->>'from');
+          INSERT INTO sheet_review_events(review_id,action,detail,at,source) SELECT id,'rename',json_object('from',b->>'from','to',b->>'to','rows',count(*)),now,src FROM sh_ren,sh GROUP BY id;
+          UPDATE sheet_review_state SET names=json_patch(names,(SELECT json_group_object(k,trim(b->>'to')) FROM sh_ren,sh WHERE id=review_id)),
+           updated_at=(SELECT now FROM sh),seq=seq+1 WHERE review_id IN (SELECT id FROM sh_ren)")?;
+        return ok(scalar("SELECT json_set(?,'$.renamed',count(*)) FROM sh_ren",&[&view(&rid,true)?])?);
+    }
+    if state!="pending"{return bad("这张签课表已处理，请重新导入");}
+    if op=="ack"{
+        if q("SELECT count(*) FROM sheet_reviews,sh,json_each(data,'$.rows') WHERE review_id=rid AND value->>'$.entry.id'=b->>'row'")?!="1"{return bad("这一行不在表上");}
+        q("UPDATE sheet_review_state SET acked=json_insert(acked,'$[#]',b->>'row'),updated_at=now,seq=seq+1 FROM sh
+           WHERE review_id=rid AND b->>'row' NOT IN (SELECT value FROM json_each(acked))")?;
+        if q("SELECT changes()")?=="1"{event(&rid,op,&q("SELECT json_object('row',b->>'row') FROM sh")?)?;}
+        return ok(view(&rid,true)?);
+    }
+    let v=view(&rid,false)?;
+    if op=="commit"{return commit(&rid,&v);}
+    let mut name=String::new();
+    if op=="topaper"{
+        if scalar("SELECT ?->>'booked'",&[&v])?!="0"{return bad("已入账，不能改成老课表");}
+        name=q("SELECT strftime('%Y%m%d_%H%M%S_',now,'+8 hours')||iif(substr(source_file,9,1)='_' AND substr(source_file,16,1)='_',substr(source_file,17),source_file) FROM sheet_reviews r JOIN evidence e ON e.sha256=r.scan_sha,sh WHERE r.review_id=rid
+             AND e.ext!='pdf' AND length(evidence_get(sha256,ext))>0")?;
+        if name.is_empty(){return bad("原件缺失或是 PDF");}
+        if scalar("SELECT count(*) FROM paper_items WHERE name=?",&[&name])?!="0"{
+            name=format!("{}_{}",q("SELECT lower(hex(randomblob(6)))")?,name);
+        }
+        scalar("INSERT INTO paper_items(name,sha256,state,updated_at,seq) SELECT ?,scan_sha,'pending',now,1 FROM sheet_reviews,sh WHERE review_id=rid",&[&name])?;
+        scalar("INSERT INTO paper_events(name,action,detail,at,source) SELECT ?,'topaper',json_object('review',rid),now,src FROM sh",&[&name])?;
+    }
+    scalar("UPDATE sheet_review_state SET state=?,seq=seq+1,updated_at=now FROM sh WHERE review_id=rid",&[if op=="archive"{"archived"}else{"topaper"}])?;
+    event(&rid,op,&scalar("SELECT json_object('paper',?)",&[&name])?)?;
+    let pending=list()?;
+    if name.is_empty(){return ok(scalar("SELECT json_object('pending',json(?))",&[&pending])?);}
+    ok(scalar("SELECT json_object('file',?,'pending',json(?))",&[&name,&pending])?)
+}
+fn commit(rid:&str,v:&str)->Reply{
+    if scalar("SELECT json_type(b,'$.decisions')='object' AND coalesce(json_type(b,'$.wrong'),'object')='object' AND NOT EXISTS(
+      SELECT 1 FROM json_each(b,'$.decisions') d WHERE d.type!='text' OR d.value NOT IN ('上课','请假','待确认') OR d.key NOT IN
+      (SELECT value->>'$.entry.id' FROM json_each(?,'$.rows'))) FROM sh",&[v])?!="1"{return bad("核对结果无效");}
+    batch("CREATE TEMP TABLE IF NOT EXISTS sh_rows(i PRIMARY KEY,r,e,n,d,t,u,k); DELETE FROM sh_rows")?;
+    scalar("INSERT INTO sh_rows SELECT a.value->>'$.entry.id',a.value,a.value->'entry',a.value->>'$.entry.name',a.value->>'$.entry.date',
+     replace(a.value->>'$.entry.time','–','-'),iif(a.value->>'$.entry.units'=2,2,1),iif(d.value='上课','lesson','leave')
+     FROM sh,json_each(?,'$.rows') a JOIN json_each(b,'$.decisions') d ON d.key=a.value->>'$.entry.id'
+     WHERE d.value!='待确认' AND NOT a.value->>'booked' AND a.value->>'status'!='停课'",&[v])?;
+    let mut saved=0;
+    let mut skipped=0;
+    let mut notes=String::from("[]");
+    let ids=q("SELECT group_concat(i,',') FROM sh_rows")?;
+    for i in ids.split(','){
+        if i.is_empty(){continue;}
+        let note=scalar("SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM students WHERE name=n) THEN n||' 已不在名单里'
+          WHEN k='lesson' AND d>today THEN '还没到日子，先不记上课'
+          WHEN k='lesson' AND EXISTS(SELECT 1 FROM packages WHERE student=n AND d BETWEEN start AND end) THEN n||' 在课包期间'
+          WHEN EXISTS(SELECT 1 FROM sh_live l WHERE l.student=n AND ((l.date=d AND l.kind IN ('lesson','noshow','leave')
+           AND (length(coalesce(l.time,''))!=11 OR length(t)!=11 OR (substr(l.time,1,5)<substr(t,7) AND substr(t,1,5)<substr(l.time,7))))
+           OR l.id='sign-'||i OR l.id GLOB 'sign-'||i||'-again[0-9]*')) THEN n||' 已入账' END
+           FROM sh_rows,sh WHERE i=?",&[i])?;
+        if !note.is_empty(){
+            skipped+=1;
+            notes=scalar("SELECT json_insert(?,'$[#]',?)",&[&notes,&note])?;
+            continue;
+        }
+        let tid=scalar("WITH RECURSIVE a(n,id) AS (SELECT 1,'sign-'||?1 UNION ALL SELECT n+1,'sign-'||?1||'-again'||(n+1)
+          FROM a WHERE EXISTS(SELECT 1 FROM ledger WHERE ledger.id=a.id)) SELECT id FROM a ORDER BY n DESC LIMIT 1",&[i])?;
+        scalar("INSERT INTO ledger(id,student,kind,date,units,delta,time,course,teacher,note,created_at,sort_ts,source,raw)
+         SELECT ?,n,k,d,u,iif(k='lesson',-u,0),t,e->>'course',e->>'teacher','签课表 '||sheet_id,now,strftime('%Y-%m-%dT%H:%M:%f000',now),
+         src,json_object('sheet',sheet_id,'review',rid,'row',i,'sign',substr(r->>'imageSha',1,32)||'.png','dual',e->'dual','name_on_sheet',e->>'renamedFrom')
+         FROM sh_rows,sh,sheet_reviews WHERE i=? AND review_id=rid",&[&tid,i])?;
+        scalar("WITH evidence_set(h,role) AS (SELECT r->>'imageSha','sign' FROM sh_rows WHERE i=?1 UNION ALL
+          SELECT r->>'leaveImageSha','leave' FROM sh_rows WHERE i=?1 UNION ALL SELECT scan_sha,'scan' FROM sheet_reviews,sh WHERE review_id=rid UNION ALL
+          SELECT sha256,'template' FROM sheet_reviews,sh,evidence_names WHERE review_id=rid AND kind='sheet_template' AND name=sheet_id)
+          INSERT INTO evidence_links(tx_id,sha256,role,sheet_id,page,row_id,at,source) SELECT ?2,h,role,sheet_id,
+          iif(role='template',NULL,page),?1,now,src FROM evidence_set,sh,sheet_reviews WHERE h IS NOT NULL AND review_id=rid",&[i,&tid])?;
+        saved+=1;
+    }
+    let pending=scalar("SELECT count(*) FROM sh,json_each(?,'$.rows') a WHERE a.value->>'ask' AND NOT a.value->>'booked'
+     AND NOT EXISTS(SELECT 1 FROM sh_live WHERE id='sign-'||(a.value->>'$.entry.id'))",&[v])?;
+    scalar("INSERT INTO sheet_checks(at,data,source)
+      SELECT now,json_object('at',now,'sheet',?1->>'sheetId','week',?1->>'week','source',?1->>'sourceFile','page',?1->>'page',
+      'row',r.value->>'$.entry.id','name',r.value->>'$.entry.name','date',r.value->>'$.entry.date','machine',r.value->>'status',
+      'reason',r.value->>'reason','final',d.value,'wrong',json(iif(w.value,'true','false')),
+      'image',coalesce(r.value->>'imageSha',''),'leaveImage',coalesce(r.value->>'leaveImageSha','')),src
+      FROM sh,json_each(?1,'$.rows') r LEFT JOIN json_each(b,'$.decisions') d ON d.key=r.value->>'$.entry.id'
+      LEFT JOIN json_each(b,'$.wrong') w ON w.key=r.value->>'$.entry.id'
+      WHERE NOT r.value->>'booked' AND r.value->>'status'!='停课' AND (d.value IN ('上课','请假') OR w.value)",&[v])?;
+    let report=scalar("SELECT json_object('saved',CAST(? AS INTEGER),'skipped',CAST(? AS INTEGER),'pending',CAST(? AS INTEGER),'notes',json(?))",
+       &[&saved.to_string(),&skipped.to_string(),&pending,&notes])?;
+    event(rid,"commit",&report)?;
+    ok(scalar("SELECT json_set(?,'$.ledger',json(?))",&[&report,&super::hours::summary()?])?)
+}

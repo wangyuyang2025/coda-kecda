@@ -1,2 +1,3 @@
-# Windows 的 .bat 要保持 CRLF
-*.bat -text
+* text=auto eol=lf
+*.bat text eol=crlf
+*.png binary

@@ -1,0 +1,518 @@
+#![dialect(Rust)]
+use super::{batch,Reply,bad,ok,run,error,query_name,replay,scalar};
+use std::io::{Read,Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+pub fn handles(path:&str)->bool {
+    matches!(path,"/v1/gaps"|"/v1/gaps/student"|"/v1/gaps/overview"|"/v1/gaps/restart"|
+        "/v1/gaps/resolve"|"/v1/gaps/resolve-batch"|"/v1/prep"|"/v1/prep/decide"|"/v1/prep/release")
+}
+fn exists(table:&str)->Option<bool> {
+    Some(scalar("SELECT count(*) FROM sqlite_master WHERE name=?", &[table])?=="1")
+}
+
+// Select the historical base *after* a move determines the actual lesson day.
+// Only gaps use the old daily snapshots. Prep uses the normal weekly schedule.
+const CALENDAR:&str = "
+CREATE TEMP TABLE IF NOT EXISTS fu_week(mon PRIMARY KEY);
+CREATE TEMP TABLE IF NOT EXISTS fu_hist(day PRIMARY KEY,rows);
+CREATE TEMP TABLE IF NOT EXISTS fu_ver(mon PRIMARY KEY,rows);
+CREATE TEMP TABLE IF NOT EXISTS fu_alias(old PRIMARY KEY,name);
+CREATE TEMP TABLE IF NOT EXISTS fu_slot(d,day,span,course,teacher,units,n,ord);
+CREATE INDEX IF NOT EXISTS temp.fu_course ON fu_slot(d,course);
+CREATE INDEX IF NOT EXISTS temp.fu_student ON fu_slot(n,d);
+DELETE FROM fu_week; DELETE FROM fu_hist; DELETE FROM fu_ver; DELETE FROM fu_alias; DELETE FROM fu_slot";
+const BUILD:&str = "
+WITH days(day,i) AS (VALUES ('周一',0),('周二',1),('周三',2),('周四',3),('周五',4),('周六',5),('周日',6)),
+snap AS MATERIALIZED (
+ SELECT mon,NULL h,coalesce((SELECT rows FROM fu_ver WHERE fu_ver.mon>w.mon ORDER BY mon LIMIT 1),
+ (SELECT json_group_array(json_object('id',id,'students',students,'day',day,'start',start,'end',end,
+ 'teacher',teacher,'units',units)) FROM courses WHERE NOT removed)) rows FROM fu_week w
+ UNION ALL SELECT mon,h.day,h.rows FROM fu_week JOIN fu_hist h ON h.day>mon
+ AND h.day<=coalesce((SELECT min(day) FROM fu_hist WHERE day>date(mon,'+6 days')),'9999-12-31')),
+base AS (SELECT mon,h,x.value r,x.value->>'id' id FROM snap,json_each(snap.rows) x WHERE NOT coalesce(x.value->>'removed',0)),
+slots AS MATERIALIZED (
+ SELECT b.mon,h,b.id,coalesce(m.day,r->>'day') day,coalesce(m.start,r->>'start') a,
+ coalesce(m.end,r->>'end') z,coalesce(m.teacher,r->>'teacher') teacher,r->>'units' units,
+ coalesce(r->>'studentNames',r->>'students') names,0 added
+ FROM base b LEFT JOIN week_changes m ON m.rowid=(SELECT max(rowid) FROM week_changes WHERE week=b.mon AND course=b.id AND type='move')
+ WHERE NOT EXISTS(SELECT 1 FROM week_changes WHERE week=b.mon AND course=b.id AND type='cancel')
+ UNION ALL SELECT week,NULL,id,day,start,end,teacher,units,students,1 FROM week_changes
+ WHERE type='add' AND week IN (SELECT mon FROM fu_week)),
+actual AS (SELECT date(mon,'+'||i||' days') d,* FROM slots JOIN days USING(day))
+INSERT INTO fu_slot SELECT d,day,a||'-'||z,actual.id,teacher,iif(units IN (1,2),units,1),
+ coalesce((SELECT name FROM fu_alias WHERE old=j.value AND h IS NOT NULL),j.value),j.key
+ FROM actual,json_each(names) j WHERE added OR h IS (SELECT min(day) FROM fu_hist WHERE day>d)";
+
+fn calendar(history:bool)->Option<()> {
+    batch(CALENDAR)?;
+    if exists("course_versions")? { run("INSERT INTO fu_ver SELECT until_week,rows FROM course_versions")?; }
+    if history && exists("course_history")? {
+        run("INSERT INTO fu_hist SELECT changed_on,rows FROM course_history")?;
+        if exists("note_aliases")? {
+            run("INSERT OR IGNORE INTO fu_alias SELECT substr(a.source_key,instr(a.source_key,'|')+1),n.student
+                FROM note_aliases a JOIN notes n ON n.id=a.note_id ORDER BY a.rowid")?;
+        }
+        batch("INSERT OR REPLACE INTO fu_alias SELECT raw->>'from_student',student FROM ledger
+            WHERE CASE WHEN json_valid(raw) THEN raw->>'from_student'<>student END ORDER BY seq;
+            DELETE FROM fu_alias WHERE old IN (SELECT name FROM students);
+            WITH RECURSIVE chain(a,b) AS (SELECT old,name FROM fu_alias UNION SELECT a,name FROM chain JOIN fu_alias ON old=b)
+            INSERT OR REPLACE INTO fu_alias SELECT a,b FROM chain WHERE b IN (SELECT name FROM students);
+            DELETE FROM fu_alias WHERE name NOT IN (SELECT name FROM students)")?;
+    }
+    Some(())
+}
+
+const GAP:&str = "
+CREATE TEMP TABLE IF NOT EXISTS fu_skip(n,d,t,PRIMARY KEY(n,d,t));
+DELETE FROM fu_skip;
+CREATE TEMP VIEW IF NOT EXISTS fu_live AS SELECT l.* FROM ledger l WHERE kind!='void'
+ AND l.id NOT IN (SELECT target FROM ledger WHERE kind='void' AND target IS NOT NULL);
+CREATE TEMP VIEW IF NOT EXISTS fu_rec AS SELECT *,
+ CASE kind WHEN 'lesson' THEN '上课' WHEN 'leave' THEN '请假' ELSE '旷课' END word
+ FROM fu_live WHERE kind IN ('lesson','leave','noshow');
+CREATE TEMP VIEW IF NOT EXISTS fu_start AS SELECT s.name n,s.paused_since paused,l.date d,
+ json_object('date',l.date,'delta',l.delta,'note',coalesce(l.note,''),'id',l.id) item
+ FROM students s JOIN ledger l ON l.seq=(SELECT seq FROM fu_live WHERE student=s.name AND kind='opening'
+ ORDER BY date DESC,sort_ts DESC,seq DESC LIMIT 1);
+CREATE TEMP VIEW IF NOT EXISTS fu_gap AS SELECT x.* FROM fu_slot x JOIN fu_start s USING(n),fu_req q
+ WHERE x.d>s.d AND x.d<q.today AND x.d>=q.since AND (s.paused IS NULL OR x.d<s.paused)
+ AND NOT EXISTS(SELECT 1 FROM fu_rec WHERE student=x.n AND date=x.d)
+ AND NOT EXISTS(SELECT 1 FROM fu_skip WHERE n=x.n AND d=x.d AND t=x.span)
+ AND NOT EXISTS(SELECT 1 FROM packages WHERE student=x.n AND x.d BETWEEN start AND end);
+CREATE TEMP VIEW IF NOT EXISTS fu_counts AS
+ WITH starts AS MATERIALIZED (SELECT n,d,paused FROM fu_start),
+ recorded AS MATERIALIZED (SELECT DISTINCT student,date FROM fu_rec)
+ SELECT x.n,count(*) c FROM fu_slot x JOIN starts s USING(n) CROSS JOIN fu_req q
+ WHERE x.d>s.d AND x.d<q.today AND x.d>=q.since AND (s.paused IS NULL OR x.d<s.paused)
+ AND NOT EXISTS(SELECT 1 FROM recorded WHERE student=x.n AND date=x.d)
+ AND NOT EXISTS(SELECT 1 FROM fu_skip WHERE n=x.n AND d=x.d AND t=x.span)
+ AND NOT EXISTS(SELECT 1 FROM packages WHERE student=x.n AND x.d BETWEEN start AND end)
+ GROUP BY x.n;
+CREATE TEMP VIEW IF NOT EXISTS fu_over AS SELECT json_object('total',coalesce(sum(c),0),'students',
+ json_group_object(n,json_object('count',c,'start',json(item)))) data FROM fu_counts JOIN fu_start USING(n);
+CREATE TEMP VIEW IF NOT EXISTS fu_detail AS SELECT json_object('name',q.who,
+ 'start',json((SELECT item FROM fu_start WHERE n=q.who)),
+ 'items',(SELECT json_group_array(json_object('date',g.d,'day',g.day,'time',replace(g.span,'-','–'),
+ 'units',g.units,'course',g.course,'classmates',(SELECT json_group_array(json_object('name',m.n,'status',
+ coalesce((SELECT word FROM fu_rec WHERE student=m.n AND date=g.d ORDER BY sort_ts,seq LIMIT 1),
+ iif(EXISTS(SELECT 1 FROM fu_skip WHERE n=m.n AND d=g.d AND t=g.span),'没这节课','没记'))) ORDER BY m.ord)
+ FROM fu_slot m WHERE m.d=g.d AND m.course=g.course AND m.n<>g.n)) ORDER BY g.d,g.span,g.course)
+ FROM fu_gap g WHERE g.n=q.who),
+ 'recorded',(SELECT json_group_array(json_object('date',date,'time',coalesce(time,''),'kind',word) ORDER BY date,time,sort_ts,seq)
+ FROM fu_rec WHERE student=q.who AND date>=coalesce((SELECT d FROM fu_start WHERE n=q.who),''))) data FROM fu_req q";
+const LIST:&str = "WITH g AS MATERIALIZED (SELECT * FROM fu_gap,fu_req WHERE who='' OR who=n)
+ SELECT json_object('today',(SELECT today FROM fu_req),'total',count(*),
+ 'by_student',(SELECT json_group_array(json_object('student',n,'count',c) ORDER BY n) FROM (SELECT n,count(*) c FROM g GROUP BY n)),
+ 'items',json_group_array(json_object('student',n,'date',d,'weekday',day,'time',span,'course',course,
+ 'teacher',teacher,'units',units) ORDER BY d,span,n,course)) FROM g";
+
+// Only called within the authenticated schedule transaction.
+pub fn missing_count()->Option<String> {
+    if run("SELECT NOT EXISTS(SELECT 1 FROM ledger WHERE kind='opening')")?=="1" {return Some(String::from("0"));}
+    batch("CREATE TEMP TABLE IF NOT EXISTS fu_req(b,who,since,day,today,ts,utc,src,rid);
+        DELETE FROM fu_req; INSERT INTO fu_req(who,since,today) SELECT '','',today FROM ctx")?;
+    gaps("count").map(|(_,text)|text)
+}
+
+fn gaps(action:&str)->Reply {
+    if action!="count" && action!="gaps" && action!="overview" && run("SELECT who<>'' FROM fu_req")?!="1" { return bad("缺学生姓名"); }
+    if run("SELECT who='' OR EXISTS(SELECT 1 FROM students WHERE name=who) FROM fu_req")?!="1" { return bad("没有这个学生"); }
+    calendar(true)?;
+    batch(GAP)?;
+    if exists("gap_dismissed")? {
+        run("INSERT INTO fu_skip SELECT student,date,time FROM gap_dismissed")?;
+    }
+    if action=="resolve" || action=="resolve-batch" {
+        run("CREATE TABLE IF NOT EXISTS gap_dismissed(student TEXT NOT NULL,date TEXT NOT NULL,time TEXT NOT NULL,
+            at TEXT,source TEXT,PRIMARY KEY(student,date,time))")?;
+    }
+    if action=="restart" {
+        if let Some(err)=restart()? { return bad(err); }
+    }
+    run("WITH RECURSIVE w(mon) AS (
+        SELECT date(max(min(d),since),'-6 days','weekday 1') FROM fu_start,fu_req
+        UNION ALL SELECT date(mon,'+7 days') FROM w,fu_req WHERE date(mon,'+7 days')<today)
+        INSERT INTO fu_week SELECT mon FROM w WHERE mon IS NOT NULL")?;
+    run(BUILD)?;
+    match action {
+        "gaps"=>ok(run(LIST)?),
+        "student"=>ok(run("SELECT data FROM fu_detail")?),
+        "count"=>Some((200,run("SELECT coalesce(sum(c),0) FROM fu_counts")?)),
+        "overview"=>ok(run("SELECT data FROM fu_over")?),
+        "restart"=>ok(run("SELECT json_set(d.data,'$.overview',json(o.data),'$.restart',
+            json_object('id',id,'delta',delta)) FROM fu_detail d,fu_over o,ledger WHERE id=(SELECT rid FROM fu_req)")?),
+        _=>resolve(action=="resolve"),
+    }
+}
+
+// Reuse the balance kernel. Test candidate openings in chronological order,
+// including payments and pending leave, without ever writing a trial row.
+fn restart()->Option<Option<&'static str>> {
+    if run("SELECT json_type(b,'$.remaining')='integer' AND b->>'remaining' BETWEEN -500 AND 500
+        AND date(b->>'date','+0 days')=b->>'date' AND b->>'date' BETWEEN '0001-01-01' AND today
+        AND NOT EXISTS(SELECT 1 FROM json_each(b) WHERE key NOT IN ('name','student','remaining','date')) FROM fu_req")?!="1" {
+        return Some(Some("请检查起点日期和剩余课时（整数，欠课填负数）"));
+    }
+    let goal=run("SELECT b->>'remaining' FROM fu_req")?.parse::<i64>().ok()?;
+    batch("UPDATE fu_req SET rid='restart-'||lower(hex(randomblob(6)));
+        INSERT INTO ledger(id,student,kind,date,delta,target,created_at,sort_ts,source,note)
+        SELECT lower(hex(randomblob(12))),who,'void',date,-delta,id,ts,utc,src,
+        '改起点：截至 '||(b->>'date')||' 剩 '||(b->>'remaining')||' 节'
+        FROM fu_live,fu_req WHERE student=who AND kind='opening'")?;
+    let history=run("WITH hist AS (SELECT seq,date,sort_ts,CASE kind WHEN 'payment' THEN 2 WHEN 'lesson' THEN 3
+        WHEN 'leave' THEN 4 WHEN 'noshow' THEN 5 WHEN 'adjust' THEN 6 END k,delta,coalesce(units,0) u
+        FROM fu_live,fu_req WHERE student=who AND date<=b->>'date'
+        UNION ALL SELECT 9223372036854775807,b->>'date',utc,1,'@',0 FROM fu_req)
+        SELECT group_concat(seq||' '||k||' '||delta||' '||u||' 0',' ' ORDER BY date,sort_ts,seq) FROM hist")?;
+    let mut lo:i64=-5000;
+    let mut hi:i64=5000;
+    while lo<hi {
+        let mid=lo+(hi-lo)/2;
+        let response=replay::dispatch(&format!("ledger {}",history.replace("@",&mid.to_string())))?;
+        let left=response.split_whitespace().nth(9)?.parse::<i64>().ok()?;
+        if left>=goal { hi=mid; } else { lo=mid+1; }
+    }
+    scalar("INSERT INTO ledger(id,student,kind,date,delta,created_at,sort_ts,source,note)
+        SELECT rid,who,'opening',b->>'date',?,ts,utc,src,'改起点：截至 '||(b->>'date')||' 剩 '||
+        (b->>'remaining')||' 节' FROM fu_req",&[&lo.to_string()])?;
+    Some(None)
+}
+
+// A batch may extend an adjacent 补记录 package. Preserve the old weeks' rates.
+fn packages()->Option<Option<&'static str>> {
+    if run("SELECT count(*) FROM fu_pick WHERE st='课包' AND flag=''")?=="0" { return Some(None); }
+    if run("SELECT count(*) FROM fu_pick WHERE st='课包' AND flag='' AND
+        (json_type(obj,'$.perWeek') IS NOT 'integer' OR pw NOT BETWEEN 1 AND 20)")?!="0" {
+        return Some(Some("课包这周扣几节：1 到 20"));
+    }
+    if run("SELECT count(*) FROM (SELECT mon FROM fu_pick WHERE st='课包' AND flag='' GROUP BY mon HAVING min(pw)<>max(pw))")?!="0" {
+        return Some(Some("同一周的课包节数要一样"));
+    }
+    batch("CREATE TEMP TABLE IF NOT EXISTS fu_pkg(m PRIMARY KEY,pw,pid);
+        DELETE FROM fu_pkg;
+        INSERT INTO fu_pkg SELECT mon,pw,NULL FROM fu_pick WHERE st='课包' AND flag='' GROUP BY mon")?;
+    if run("SELECT count(*) FROM fu_pkg,packages,fu_req WHERE student=who AND start<=date(m,'+6 days') AND end>=m")?!="0" {
+        return Some(Some("这周已经在课包里了"));
+    }
+    while run("SELECT count(*) FROM fu_pkg WHERE pid IS NULL")?!="0" {
+        batch("UPDATE fu_pkg SET pid=coalesce((SELECT id FROM packages,fu_req WHERE student=who AND note='补记录'
+            AND (end=date(m,'-1 day') OR start=date(m,'+7 days')) ORDER BY packages.rowid LIMIT 1),lower(hex(randomblob(4))))
+            WHERE m=(SELECT min(m) FROM fu_pkg WHERE pid IS NULL);
+            WITH RECURSIVE step AS (SELECT * FROM fu_pkg WHERE pid IS NOT NULL ORDER BY m DESC LIMIT 1),
+            ws(d,n) AS (SELECT m,pw FROM step UNION ALL
+            SELECT start,coalesce(json_extract(weeks,'$.'||start),per_week) FROM packages,step WHERE id=pid
+            UNION ALL SELECT date(d,'+7 days'),coalesce(json_extract(weeks,'$.'||date(d,'+7 days')),per_week)
+            FROM ws,packages,step WHERE id=pid AND d<>m AND date(d,'+7 days')<=end)
+            INSERT OR REPLACE INTO packages(id,student,start,end,per_week,note,weeks,source)
+            SELECT pid,who,min(d),date(max(d),'+6 days'),max(n),'补记录',
+            json_group_object(d,n) FILTER(WHERE n<>(SELECT max(n) FROM ws)),src FROM ws,step,fu_req")?;
+    }
+    batch("CREATE TEMP TABLE IF NOT EXISTS fu_want(base PRIMARY KEY,n,d,amount,note);
+        DELETE FROM fu_want;
+        WITH RECURSIVE w(id,m) AS (SELECT id,date(start,'-6 days','weekday 1') FROM packages WHERE start<=end AND per_week IS NOT NULL
+        UNION ALL SELECT w.id,date(m,'+7 days') FROM w JOIN packages USING(id) WHERE date(m,'+7 days')<=end),
+        charges AS (SELECT id,student,m,note,coalesce(json_extract(weeks,'$.'||m),per_week) u FROM w JOIN packages USING(id))
+        INSERT INTO fu_want SELECT 'pkg-'||id||'-'||m,student,date(m,'+6 days'),-u,
+        '课包 '||strftime('%m/%d',m)||' 起这一周扣 '||u||' 节'||iif(coalesce(note,'')='','','（'||note||'）')
+        FROM charges,fu_req WHERE date(m,'+6 days')<today AND u<>0;
+        INSERT INTO ledger(id,student,kind,date,delta,target,note,created_at,sort_ts,source)
+        SELECT lower(hex(randomblob(12))),student,'void',date,-delta,id,'课包改了，重新按周扣',ts,utc,src
+        FROM fu_live,fu_req WHERE id GLOB 'pkg-*' AND NOT EXISTS(SELECT 1 FROM fu_want
+        WHERE base=substr(id,1,instr(id||'#','#')-1) AND student=n AND amount=delta);
+        WITH RECURSIVE fresh(base,k,tid) AS (SELECT base,1,base FROM fu_want WHERE NOT EXISTS(
+        SELECT 1 FROM fu_live WHERE substr(id,1,instr(id||'#','#')-1)=base)
+        UNION ALL SELECT base,k+1,base||'#'||(k+1) FROM fresh WHERE tid IN (SELECT id FROM ledger))
+        INSERT INTO ledger(id,student,kind,date,delta,note,created_at,sort_ts,source)
+        SELECT tid,n,'adjust',d,amount,note,ts,utc,src FROM fresh JOIN fu_want USING(base),fu_req
+        WHERE tid NOT IN (SELECT id FROM ledger) AND n IN (SELECT name FROM students) ORDER BY base")?;
+    Some(None)
+}
+
+const PICKS:&str="
+CREATE TEMP TABLE IF NOT EXISTS fu_pick(i PRIMARY KEY,obj,st,d,t,mon,pw,u,c,teacher,flag,actual,span,tid);
+DELETE FROM fu_pick;
+WITH req AS (SELECT j.key i,j.value obj,j.value->>'status' st,j.value->>'date' d,
+ trim(replace(j.value->>'time','–','-')) t,who FROM fu_req,json_each(b,'$.items') j),
+slots AS (SELECT r.*,g.units u,g.course c,g.teacher,
+ row_number() OVER(PARTITION BY r.i ORDER BY g.course) choice
+ FROM req r LEFT JOIN fu_gap g ON g.n=r.who AND g.d=r.d AND g.span=r.t)
+INSERT INTO fu_pick SELECT i,obj,st,d,t,date(d,'-6 days','weekday 1'),obj->>'perWeek',u,c,teacher,
+ CASE WHEN (u IS NOT NULL AND row_number() OVER(PARTITION BY d,t ORDER BY i)>1)
+ OR EXISTS(SELECT 1 FROM fu_skip s WHERE s.n=who AND s.d=slots.d AND s.t=slots.t)
+ OR EXISTS(SELECT 1 FROM fu_rec WHERE student=who AND date=d AND (length(coalesce(time,''))<>11 OR
+ (substr(time,1,5)<substr(t,7) AND substr(t,1,5)<substr(time,7)))) THEN 'dup'
+ WHEN u IS NULL THEN 'gone' ELSE '' END,d,t,NULL FROM slots WHERE choice=1;
+UPDATE fu_pick SET actual=obj->>'newDate',span=obj->>'newTime',c=NULL,teacher=NULL WHERE st='改时间' AND flag=''";
+const SAVE:&str="
+UPDATE fu_pick SET span=span||'-'||strftime('%H:%M',min('2000-01-01 23:59:00',
+ datetime(span,'+'||(unixepoch(substr(t,7))-unixepoch(substr(t,1,5)))||' seconds')))
+ WHERE flag='' AND st='改时间';
+UPDATE fu_pick SET flag='dup' WHERE flag='' AND st IN ('改时间','上课','请假') AND (
+ EXISTS(SELECT 1 FROM fu_rec,fu_req WHERE student=who AND date=actual AND
+ (length(coalesce(time,''))<>11 OR (substr(time,1,5)<substr(span,7) AND substr(span,1,5)<substr(time,7))))
+ OR EXISTS(SELECT 1 FROM fu_start s,fu_req WHERE s.n=who AND (s.d>actual OR
+ (s.d=actual AND (item->>'id' GLOB 'restart-*' OR item->>'id' GLOB 'paper-*'))))
+ OR (st<>'请假' AND EXISTS(SELECT 1 FROM packages,fu_req WHERE student=who AND actual BETWEEN start AND end)));
+INSERT OR IGNORE INTO gap_dismissed(student,date,time,at,source)
+ SELECT who,d,t,ts,src FROM fu_pick,fu_req WHERE st IN ('没上','改时间') AND flag='';
+INSERT OR IGNORE INTO fu_skip SELECT student,date,time FROM gap_dismissed;
+UPDATE fu_pick SET tid='gap-'||lower(hex(randomblob(8))) WHERE flag='' AND st IN ('上课','请假','改时间')";
+const BOOK:&str="
+INSERT INTO ledger(id,student,kind,date,units,delta,time,course,teacher,note,created_at,sort_ts,source)
+ SELECT tid,who,iif(st='请假','leave','lesson'),actual,u,iif(st='请假',0,-u),span,c,teacher,
+ iif(st='改时间','补记录（课表 '||d||' '||t||'，实际 '||actual||' '||span||'）','补记录'),ts,utc,src
+ FROM fu_pick,fu_req WHERE tid IS NOT NULL ORDER BY i";
+
+fn resolve(single:bool)->Reply {
+    if single {
+        if run("SELECT NOT EXISTS(SELECT 1 FROM json_each(b) WHERE key NOT IN ('student','date','time','status'))
+            AND b->>'status' IN ('上课','请假','没上','恢复') AND date(b->>'date','+0 days')=b->>'date'
+            AND b->>'date'>='0001-01-01' AND length(t)=11 AND substr(t,6,1)='-'
+            AND strftime('%H:%M',substr(t,1,5))=substr(t,1,5) AND strftime('%H:%M',substr(t,7))=substr(t,7)
+            AND substr(t,1,5)<substr(t,7) AND substr(t,7)<'24:00'
+            FROM (SELECT b,replace(b->>'time','–','-') t FROM fu_req)")?!="1" {
+            return bad("请检查日期、时段和补记状态");
+        }
+        run("UPDATE fu_req SET b=json_object('items',json_array(json_set(b,'$.time',replace(b->>'time','–','-'))))")?;
+    } else if run("SELECT json_type(b,'$.items')='array' AND json_array_length(b,'$.items') BETWEEN 1 AND 500
+        AND NOT EXISTS(SELECT 1 FROM json_each(b) WHERE key NOT IN ('student','items'))
+        AND NOT EXISTS(SELECT 1 FROM json_each(b,'$.items') j WHERE CASE WHEN j.type='object' THEN
+        json_type(j.value,'$.date') IS NOT 'text' OR json_type(j.value,'$.time') IS NOT 'text' OR
+        coalesce(j.value->>'status','') NOT IN ('上课','请假','没上','课包','改时间') OR
+        (SELECT count(*)<>count(DISTINCT key) FROM json_each(j.value)) ELSE 1 END) FROM fu_req")?!="1" {
+        return bad("请检查补记列表和每节课的状态");
+    }
+    batch(PICKS)?;
+    if run("SELECT count(*) FROM fu_pick,fu_req WHERE st='改时间' AND flag='' AND
+        (date(actual,'+0 days') IS NOT actual OR actual IS NULL OR actual<'0001-01-01' OR actual>=today
+        OR span IS NULL OR strftime('%H:%M',span) IS NOT span OR span>='24:00')")?!="0" {
+        return bad("补录时间不对，只能补今天以前的课");
+    }
+    if let Some(err)=packages()? { return bad(err); }
+    batch(SAVE)?;
+    // Resolve overlapping rows in input order. Only a successful earlier row blocks the next one.
+    if run("SELECT count(*) FROM fu_pick WHERE tid IS NOT NULL")?!="0" {
+        let ids=run("SELECT group_concat(i,',' ORDER BY i) FROM fu_pick WHERE tid IS NOT NULL")?;
+        for idx in ids.split(',') {
+            scalar("UPDATE fu_pick AS p SET flag='dup',tid=NULL WHERE i=cast(? AS integer)
+                AND EXISTS(SELECT 1 FROM fu_pick x WHERE x.i<p.i AND x.tid IS NOT NULL AND x.actual=p.actual
+                AND substr(x.span,1,5)<substr(p.span,7) AND substr(p.span,1,5)<substr(x.span,7))",&[idx])?;
+        }
+    }
+    // Actual attendance matches the regular schedule, even if the original
+    // missing lesson came from a legacy snapshot. Preserve the gap calendar.
+    if run("SELECT count(*) FROM fu_pick WHERE st='改时间' AND tid IS NOT NULL")?!="0" {
+        batch("CREATE TEMP TABLE IF NOT EXISTS fu_original AS SELECT * FROM fu_slot WHERE 0;
+            DELETE FROM fu_original; INSERT INTO fu_original SELECT * FROM fu_slot;
+            DELETE FROM fu_slot; DELETE FROM fu_hist; DELETE FROM fu_week;
+            INSERT OR IGNORE INTO fu_week SELECT date(actual,'-6 days','weekday 1')
+            FROM fu_pick WHERE st='改时间' AND tid IS NOT NULL")?;
+        run(BUILD)?;
+        batch("UPDATE fu_pick AS p SET (c,teacher)=(SELECT s.course,s.teacher FROM fu_slot s,fu_req
+            WHERE s.n=who AND s.d=p.actual AND substr(s.span,1,5)<substr(p.span,7)
+            AND substr(p.span,1,5)<substr(s.span,7) GROUP BY s.n HAVING count(*)=1)
+            WHERE st='改时间' AND tid IS NOT NULL;
+            DELETE FROM fu_slot; INSERT INTO fu_slot SELECT * FROM fu_original; DELETE FROM fu_original")?;
+    }
+    run(BOOK)?;
+    if single {
+        let result=run("SELECT json_set(b->'$.items[0]','$.saved',0) FROM fu_req")?;
+        if run("SELECT st FROM fu_pick")?=="恢复" {
+            run("DELETE FROM gap_dismissed WHERE (student,date,time) IN (SELECT who,d,t FROM fu_req,fu_pick)")?;
+            return ok(scalar("SELECT json_set(?,'$.restored',json(iif(changes(),'true','false')))",&[&result])?);
+        }
+        if !run("SELECT flag FROM fu_pick")?.is_empty() {
+            return ok(scalar("SELECT json_set(?,'$.already',json('true'),'$.note','这节不在待补清单里（已经补过、点过没上，或课表上没有）')",&[&result])?);
+        }
+        if run("SELECT st FROM fu_pick")?=="没上" {
+            return ok(scalar("SELECT json_set(?,'$.dismissed',json('true'))",&[&result])?);
+        }
+        let n=run("SELECT who FROM fu_req")?;
+        let state=replay::balances(&scalar(replay::SNAPSHOT,&[&n,&n])?,true)?;
+        return ok(scalar("SELECT json_set(?1,'$.saved',1,'$.id',tid,'$.kind',iif(st='请假','leave','lesson'),
+            '$.units',u,'$.state',json_object('has_start',json(?2->'has_start'),'remaining',?2->>'remaining',
+            'pending',?2->>'pending','total',?2->>'total','unleft',?2->>'unleft')) FROM fu_pick",&[&result,&state])?);
+    }
+    ok(run("SELECT json_set(d.data,'$.overview',json(o.data),'$.saved',count(tid),
+        '$.skipped',sum(st IN ('没上','改时间') AND flag=''),'$.gone',sum(flag='gone'),
+        '$.dup',json_group_array(replace(substr(p.d,6),'-','/')||' '||t||' 已经补过了' ORDER BY i) FILTER(WHERE flag='dup'),
+        '$.packaged',count(DISTINCT mon) FILTER(WHERE st='课包' AND flag=''),
+        '$.ids',json_group_array(tid ORDER BY i) FILTER(WHERE tid IS NOT NULL))
+        FROM fu_detail d,fu_over o,fu_pick p")?)
+}
+
+const PREPS:&str="CREATE TEMP VIEW IF NOT EXISTS fu_preps AS SELECT p.*,
+ json_object('id',id,'student',student,'source_date',source_date,'source_course',source_course,
+ 'source_start',coalesce((SELECT substr(span,1,5) FROM fu_slot WHERE course=p.source_course AND d=p.source_date LIMIT 1),''),
+ 'status',status,'round',round_no,'song',song,'eid',eid,'path',path,'view',view_mode,
+ 'instrument',instrument,'series',series,'level',level,'reason',reason,'stuck',stuck,
+ 'created',created,'updated',updated,'released',released) item FROM preps p";
+
+fn encode(value:&str)->String {
+    let mut out=String::new();
+    for c in value.bytes() {
+        if c.is_ascii_alphanumeric() || b"-._~".contains(&c) { out.push(c as char); }
+        else { out.push_str(&format!("%{:02X}",c)); }
+    }
+    out
+}
+
+fn prep(action:&str)->Reply {
+    let mut id=String::new();
+    if action!="prep" {
+        if scalar("SELECT json_type(b,'$.id')='text' AND length(b->>'id') BETWEEN 1 AND 80
+            AND NOT EXISTS(SELECT 1 FROM json_each(b) WHERE key<>'id' AND
+            (?1='release' OR key NOT IN ('round','choice','note'))) FROM fu_req",&[action])?!="1" {
+            return bad("委托编号或参数不对");
+        }
+        if run("SELECT instr(b->>'id',char(10))+instr(b->>'id',char(13)) FROM fu_req")?!="0" {
+            return bad("委托编号不对");
+        }
+        id=run("SELECT b->>'id' FROM fu_req")?;
+        if !id.chars().all(|c| c.is_alphanumeric() || "._-".contains(c)) { return bad("委托编号不对"); }
+        if action=="decide" && run("SELECT json_type(b,'$.choice')='text' AND length(trim(b->>'choice',char(9,10,13,32)))>0
+            AND length(b->>'choice')<=80 AND (b->>'note' IS NULL OR
+            (json_type(b,'$.note')='text' AND length(b->>'note')<=2000))
+            AND (b->>'round' IS NULL OR (json_type(b,'$.round') IN ('integer','text')
+            AND length(trim(b->>'round')) BETWEEN 1 AND 6 AND trim(b->>'round') NOT GLOB '*[^0-9]*')) FROM fu_req")?!="1" {
+            return bad("请检查选项、轮次和备注");
+        }
+    }
+    if !exists("preps")? {
+        if action=="prep" { return ok(run("SELECT json_object('date',day,'items',json_array()) FROM fu_req")?); }
+        return Some(error(404,"没有这条备课"));
+    }
+    if action!="prep" {
+        let status=scalar("SELECT status FROM preps WHERE id=?",&[&id])?;
+        if status.is_empty() { return Some(error(404,"没有这条备课")); }
+        if action=="decide" {
+            let msg=run("SELECT json_patch(json_object('id',b->>'id','choice',trim(b->>'choice',char(9,10,13,32)),'text',coalesce(b->>'note','')),
+                iif(b->>'round' IS NULL,'{}',json_object('round',cast(b->>'round' AS integer)))) FROM fu_req")?;
+            // Commit the read transaction before talking to the inbox.
+            return Some((202,msg));
+        }
+        if status=="放着" {
+            scalar("UPDATE preps SET status='已解除',released=(SELECT ts FROM fu_req),updated=(SELECT ts FROM fu_req)
+                WHERE id=?",&[&id])?;
+            scalar("INSERT INTO prep_events(prep,action,data,at,source) SELECT ?,'release',
+                json_object('status',json_object('from','放着','to','已解除')),ts,src FROM fu_req",&[&id])?;
+        } else if status!="已解除" { return bad("只有「放着」的备课能解除"); }
+    }
+    calendar(false)?;
+    scalar("INSERT OR IGNORE INTO fu_week SELECT date(day,'-6 days','weekday 1') FROM fu_req
+        UNION SELECT date(source_date,'-6 days','weekday 1') FROM preps,fu_req
+        WHERE (?1='' AND source_date<=day AND status<>'已解除') OR id=?1",&[&id])?;
+    run(BUILD)?;
+    run(PREPS)?;
+    if action=="release" {
+        return ok(scalar("SELECT json_object('ok',json('true'),'prep',json(item)) FROM fu_preps WHERE id=?",&[&id])?);
+    }
+    let site=run("SELECT rtrim(coalesce(nullif((SELECT value FROM meta WHERE key='prep_site_url'),''),'http://127.0.0.1:8797'),'/')")?;
+    let rows=run("SELECT group_concat(item,char(30) ORDER BY student,created,id) FROM fu_preps p,fu_req q
+        WHERE status<>'已解除' AND student IN (SELECT name FROM students) AND (source_date=q.day OR
+        (source_date<q.day AND status<>'不备了' AND EXISTS(SELECT 1 FROM fu_slot WHERE d=q.day AND n=p.student)))")?;
+    let mut items=Vec::new();
+    for row in rows.split('\x1e') {
+        if row.is_empty() { continue; }
+        if scalar("SELECT ?1->>'status'='放着' AND ?1->>'song'<>'' AND ?1->>'eid'<>''",&[row])?=="1" {
+            let mut url=format!("{}/e/{}?n={}",site,encode(&scalar("SELECT ?->>'eid'",&[row])?),
+                encode(&scalar("SELECT ?->>'song'",&[row])?));
+            let view=scalar("SELECT ?->>'view'",&[row])?;
+            if !view.is_empty() { url.push_str(&format!("&v={}",encode(&view))); }
+            items.push(scalar("SELECT json_set(?,'$.url',?)",&[row,&url])?);
+        } else { items.push(row.to_string()); }
+    }
+    ok(format!("{{\"date\":\"{}\",\"items\":[{}]}}",run("SELECT day FROM fu_req")?,items.join(",")))
+}
+
+// One fixed destination, no proxy, redirect or retry. Never use the real
+// inbox as a fallback when running tests.
+fn send(msg:&str)->Option<(u32,String)> {
+    let test=std::env::var("LESSONS_TEST").unwrap_or_default()=="1";
+    let url=std::env::var("LESSONS_INBOX_URL").unwrap_or_else(|_|"http://127.0.0.1:8790/api/add".to_string());
+    let host=url.strip_prefix("http://")?.split('/').next()?;
+    if !host.bytes().all(|c| c.is_ascii_alphanumeric() || b"-.:".contains(&c)) { return None; }
+    if test && (!host.starts_with("127.0.0.1:") || host.split(':').nth(1)?.parse::<u16>().ok()?==8790) { return None; }
+    let addr=std::net::ToSocketAddrs::to_socket_addrs(&host).ok()?.next()?;
+    let timeout=Duration::from_secs(15);
+    let mut sock=TcpStream::connect_timeout(&addr,timeout).ok()?;
+    sock.set_read_timeout(Some(timeout)).ok()?;
+    sock.set_write_timeout(Some(timeout)).ok()?;
+    write!(sock,"POST /api/decide HTTP/1.0\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",host,msg.len(),msg).ok()?;
+    let mut text=String::new();
+    sock.take(1048577).read_to_string(&mut text).ok()?;
+    if text.len()>1048576 { return None; }
+    let (head,raw)=text.split_once("\r\n\r\n")?;
+    let code=head.split_ascii_whitespace().nth(1)?.parse::<u32>().ok()?;
+    if code==404 { return Some(error(409,"已经定过了")); }
+    for line in head.lines().skip(1) {
+        let (name,v)=line.split_once(':')?;
+        if name.eq_ignore_ascii_case("content-length") && v.trim().parse::<usize>().ok()?!=raw.len() { return None; }
+    }
+    let body=raw.replace('\n'," ").replace('\r'," ").replace('\t'," ");
+    if code==400 {
+        return Some((400,scalar("SELECT json_object('ok',json('false'),'error',
+            coalesce(CASE WHEN json_valid(?1) THEN nullif(?1->>'error','') END,'引擎没收下'))",&[&body])?));
+    }
+    if code!=200 || scalar("SELECT CASE WHEN json_valid(?1) THEN json_type(?1,'$.ok')='true' END",&[&body])?!="1" { return None; }
+    ok(scalar("SELECT json_object('ok',json('true'),'msg',coalesce(nullif(?1->>'msg',''),?1->>'message',''))",&[&body])?)
+}
+
+fn request(action:&str,query:&str,body:&str,key:&str,post:bool)->Reply {
+    let role=scalar("SELECT role FROM phones WHERE key_hash=sha256(?) AND revoked_at IS NULL",&[key])?;
+    if role.is_empty() { return Some(error(401,"设备未配对")); }
+    if (post || action=="prep") && !matches!(role.as_str(),"desktop"|"full"|"admin") {
+        return Some(error(403,"这台设备只能看"));
+    }
+    let mut name=String::new();
+    let mut date=String::new();
+    if post {
+        if !query.is_empty() || body.bytes().any(|c| c<32) || scalar("SELECT CASE WHEN json_valid(?1)
+            THEN json_type(?1)='object' AND (SELECT count(*)=count(DISTINCT key) FROM json_each(?1)) END",&[body])?!="1" {
+            return bad("请检查请求正文");
+        }
+        if matches!(action,"resolve"|"resolve-batch"|"restart") {
+            if scalar("SELECT coalesce(json_type(?1,'$.student'),iif(?2='restart',json_type(?1,'$.name'),NULL))='text'",&[body,action])?!="1" {
+                return bad("缺学生姓名");
+            }
+            name=scalar("SELECT trim(coalesce(?1->>'student',?1->>'name'))",&[body])?;
+        }
+    } else if !query.is_empty() {
+        for field in query.split('&') {
+            let (k,v)=field.split_once('=').unwrap_or(("",""));
+            let value=query_name(v).unwrap_or_default();
+            if action=="prep" && k=="date" && v.is_empty() && query=="date=" { continue; }
+            if value.is_empty() { return bad("参数不对"); }
+            match (action,k) {
+                ("gaps","student")|("student","name") if name.is_empty()=>name=value,
+                ("gaps","since")|("prep","date") if date.is_empty()=>date=value,
+                _=>return bad("参数不对"),
+            }
+        }
+    }
+    if !date.is_empty() && scalar("SELECT date(?1,'+0 days')=?1 AND ?1>='0001-01-01'",&[&date])?!="1" { return bad("日期不对"); }
+    batch("CREATE TEMP TABLE IF NOT EXISTS fu_req(b,who,since,day,today,ts,utc,src,rid); DELETE FROM fu_req")?;
+    scalar("INSERT INTO fu_req SELECT ?1,?2,?3,coalesce(nullif(?3,''),date('now','+8 hours')),date('now','+8 hours'),
+        strftime('%Y-%m-%dT%H:%M:%S+08:00','now','+8 hours'),strftime('%Y-%m-%dT%H:%M:%S.000000','now'),
+        iif(role='desktop','desktop:','phone:')||no,NULL FROM phones WHERE key_hash=sha256(?4)",&[body,&name,&date,key])?;
+    if matches!(action,"prep"|"release"|"decide") { prep(action) } else { gaps(action) }
+}
+
+pub fn route(method:&str,path:&str,query:&str,body:&str,key:&str)->Reply {
+    let action=path.rsplit('/').next()?;
+    let post=!matches!(action,"gaps"|"student"|"overview"|"prep");
+    if method!=if post {"POST"} else {"GET"} { return Some(error(405,"方法不对")); }
+    if run(if post && action!="decide" {"BEGIN IMMEDIATE"} else {"BEGIN"}).is_none() {
+        return Some(error(503,"账本忙，请重试"));
+    }
+    let result=request(action,query,if post {body} else {"{}"},key,post);
+    match result {
+        Some((status,data)) if (status==200 || status==202) && run("COMMIT").is_some()=>{
+            if status==202 { return Some(send(&data).unwrap_or_else(||error(502,"没送到：引擎没应或没说收下"))); }
+            Some((status,data))
+        }
+        other=>{ run("ROLLBACK")?; match other { Some((200,_))|Some((202,_))=>None, _=>other } }
+    }
+}

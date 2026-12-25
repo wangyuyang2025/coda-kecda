@@ -1,0 +1,272 @@
+#![dialect(Rust)]
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
+mod replay;
+mod rules;
+mod students;
+mod pair;
+mod records;
+mod followup;
+mod sheets;
+mod evidence;
+mod incoming;
+mod roster;
+mod hours;
+mod schedule;
+mod stream;
+
+fn query_name(raw: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    let mut input = raw.bytes();
+    while let Some(c) = input.next() {
+        let v = if c == b'%' {
+            let a = (input.next()? as char).to_digit(16)?;
+            let b = (input.next()? as char).to_digit(16)?;
+            (a * 16 + b) as u8
+        } else if c == b'+' { b' ' } else { c };
+        if v < 32 || v == 127 { return None; }
+        bytes.push(v);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+
+// One SQL statement and zero or more text binds. Only static SQL crosses this boundary.
+fn scalar(sql: &str, args: &[&str]) -> Option<String> {
+    let mut line = sql.replace('\n'," ");
+    for arg in args {
+        if arg.bytes().any(|b| b < 32) { return None; }
+        line.push('\t');
+        line.push_str(arg);
+    }
+    println!("{}", line);
+    io::stdout().flush().ok()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer).ok()?;
+    Some(answer.trim_end_matches('\n').strip_prefix('+')?.to_string())
+}
+
+const DEVICES: &str = "SELECT json_group_array(json_object('no',no,'name',name,'paired_at',paired_at,'last_seen',last_seen,'active',json(iif(revoked_at IS NULL,'true','false')),'revoked_at',revoked_at,'role',role,'online',json(iif(revoked_at IS NULL AND unixepoch('subsec')-last_seen<45,'true','false')))) FROM (SELECT * FROM phones ORDER BY no)";
+const REQUESTS: &str = "SELECT json_group_array(json_object('rid',rid,'code',code6,'name',name,'created',cast(created_at AS INTEGER))) FROM (SELECT * FROM pair_requests WHERE state='pending' AND expires_at>=unixepoch('subsec') ORDER BY created_at)";
+
+type Reply = Option<(u32,String)>;
+fn run(sql:&str)->Option<String>{scalar(sql,&[])}
+fn batch(sql:&str)->Option<()> {
+    scalar("@statements",&[&sql.replace('\n'," ")])?;
+    Some(())
+}
+fn finish(result:Reply)->Reply {
+    if matches!(result,Some((200,_))) && run("COMMIT").is_some() { return result; }
+    run("ROLLBACK")?;
+    result.filter(|v| v.0!=200)
+}
+fn bad(msg:&str)->Reply {Some(error(400,msg))}
+fn conflict(msg:&str)->Reply {Some(error(409,msg))}
+fn ok(data:String)->Reply {Some((200,format!("{{\"ok\":true,\"data\":{}}}",data)))}
+
+fn error(status: u32, message: &str) -> (u32,String) {
+    (status, format!("{{\"ok\":false,\"error\":\"{}\"}}", message))
+}
+
+// Single-threaded. Clear both reads before any write, including streamed uploads.
+// External commits change SQLite data_version. Never reuse across devices or minutes.
+type Reports = [Option<(String,String)>;2];
+fn dispatch(header: &str, body: &str, reports:&mut Reports) -> Reply {
+    let mut lines = header.lines();
+    let mut request = lines.next()?.split_ascii_whitespace();
+    let method = request.next()?;
+    let target = request.next()?;
+    let (path,query) = target.split_once('?').unwrap_or((target,""));
+    if method == "GET" && path == "/v1/ping" {
+        return Some((200, "{\"ok\":true,\"version\":\"3.6.0\"}".to_string()));
+    }
+    let mut key = "";
+    for line in lines {
+        if let Some((name,value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("authorization") {
+                if !key.is_empty() { return Some(error(400,"重复的鉴权头")); }
+                if let Some((scheme,token)) = value.trim().split_once(' ') {
+                    if scheme.eq_ignore_ascii_case("bearer") { key = token.trim(); }
+                }
+            }
+        }
+    }
+    if pair::handles(path) && (path=="/v1/pair" || path=="/v1/pair/request" || path.starts_with("/v1/pair/request/")) { return pair::route(method,path,body,key,stream::header(header,"x-pair-secret")); }
+    let role = if key.is_empty() { String::new() } else {
+        scalar("SELECT role FROM phones WHERE key_hash=sha256(?) AND revoked_at IS NULL", &[key])?
+    };
+    if role.is_empty() { return Some(error(401,"没有配对或钥匙不对")); }
+    let _ = scalar("UPDATE phones SET last_seen=unixepoch('subsec') WHERE key_hash=sha256(?) AND revoked_at IS NULL AND (last_seen IS NULL OR last_seen>unixepoch('subsec') OR unixepoch('subsec')-last_seen>=10)", &[key]);
+    if pair::handles(path) { return pair::route(method,path,body,key,""); }
+    if !matches!(role.as_str(),"full"|"view"|"desktop"|"admin"){return Some(error(403,"设备角色无效"));}
+    if method=="POST" && role=="view" {return Some(error(403,"这台设备只能看"));}
+    if (path.starts_with("/v1/camera") || matches!(path,"/v1/inbox/path"|"/v1/inbox/archive"|"/v1/inbox/tool"|"/v1/inbox/need-transcript"|"/v1/inbox/transcript")) && role!="desktop" {return Some(error(403,"仅限桌面设备"));}
+    if records::handles(path) { return records::route(method,path,query,body,key); }
+    if hours::handles(path) { return hours::route(method,path,query,body,key); }
+    if roster::handles(path) { return roster::route(method,path,query,body,key); }
+    if incoming::handles(path) { return incoming::route(method,path,query,body,key); }
+    if evidence::handles(path) { return evidence::route(method,path,query,body,key); }
+    if sheets::handles(path) { return sheets::route(method,path,query,body,key); }
+    if followup::handles(path) { return followup::route(method,path,query,body,key); }
+    if method=="GET" && matches!(path,"/v1/today"|"/v1/schedule") {
+        let slot=if path=="/v1/today" {0} else {1};
+        let version_sql="SELECT json_array(data_version,strftime('%Y%m%d%H%M','now','+8 hours'),sha256(?1),role,?2)
+            FROM pragma_data_version,phones WHERE key_hash=sha256(?1) AND revoked_at IS NULL";
+        let version=scalar(version_sql,&[key,query])?;
+        if version.is_empty(){return Some(error(401,"设备未配对"));}
+        if let Some((v,data))=&reports[slot] {
+            if version==*v {return Some((200,data.clone()));}
+        }
+        let answer=schedule::route(method,path,query,body,key);
+        if let Some((200,data))=&answer {
+            if version==scalar(version_sql,&[key,query])? {
+                reports[slot]=Some((version,data.clone()));
+            }
+        }
+        return answer;
+    }
+    if schedule::handles(path) { return schedule::route(method,path,query,body,key); }
+    if method == "POST" && path == "/v1/students/add" {
+        if role == "view" { return Some(error(403,"这台设备只能看")); }
+        if !query.is_empty() { return Some(error(400,"参数放入请求正文")); }
+        return students::add(body,key);
+    }
+    if method == "GET" && path == "/v1/status" {
+        let devices=if scalar("SELECT count(*) FROM pragma_table_info('phones') WHERE name IN ('name','paired_at')",&[])?=="2" {
+            scalar(DEVICES,&[])?
+        } else {
+            scalar("SELECT json_group_array(json_object('role',role,'no',no,'active',json('true'))) FROM phones WHERE revoked_at IS NULL",&[])?
+        };
+        let counts=scalar("SELECT json_object('courses',(SELECT count(*) FROM courses WHERE removed=0),'students',(SELECT count(*) FROM students WHERE in_roster=1),'ledger',(SELECT count(*) FROM ledger))",&[]).unwrap_or_else(||"{}".to_string());
+        let info=scalar("WITH d AS (SELECT value AS j FROM json_each(?1) WHERE value->>'active'=1), base AS (SELECT machine_info(role='desktop') AS meta,no FROM phones WHERE key_hash=sha256(?2) AND revoked_at IS NULL)
+            SELECT json_set(meta,'$.ok',json('true'),'$.phone',no,'$.version','3.6.0',
+            '$.data',json_patch(meta->'data',?3),
+            '$.connected',(SELECT json_group_array(j->>'name') FROM d WHERE j->>'role'<>'desktop' AND j->>'online'=1),
+            '$.paired',(SELECT json_group_array(json_object('no',j->>'no','name',j->>'name','role',j->>'role','paired_at',j->>'paired_at')) FROM d))
+            FROM base",&[&devices,key,&counts])?;
+        if info.is_empty() { return Some(error(401,"设备未配对")); }
+        return Some((200,info));
+    }
+    if method == "GET" && path == "/v1/students" {
+        let rows = scalar("SELECT json_group_array(json_object('name',name,'paused_since',paused_since,'in_roster',in_roster) ORDER BY name) FROM students", &[])?;
+        return Some((200,format!("{{\"ok\":true,\"data\":{}}}",rows)));
+    }
+    if method == "GET" && path == "/v1/hours/balance" {
+        let mut name = String::new();
+        if !query.is_empty() {
+            if query.contains('&') || !query.starts_with("student=") {
+                return Some(error(400,"余额查询只接受一个学生"));
+            }
+            name = match query_name(&query[8..]) {
+                Some(v) if !v.is_empty() => v,
+                _ => return Some(error(400,"请检查学生姓名")),
+            };
+        }
+        let result = scalar(replay::SNAPSHOT,&[&name,&name])?;
+        if !name.is_empty() && result.is_empty() { return Some(error(400,"学生不存在")); }
+        let data = replay::balances(&result,!name.is_empty())?;
+        return Some((200,format!("{{\"ok\":true,\"data\":{}}}",data)));
+    }
+    if path == "/v1/pair/devices" || path == "/v1/pair/requests" {
+        if role == "view" { return Some(error(403,"这台设备只能看")); }
+        if role != "desktop" && role != "admin" {
+            return Some(error(403,"这台设备不能管理设备（要「管理」钥匙）"));
+        }
+        if method != "GET" { return Some(error(405,"方法不对")); }
+        let data = scalar(if path == "/v1/pair/devices" { DEVICES } else { REQUESTS }, &[])?;
+        return Some((200,format!("{{\"ok\":true,\"data\":{}}}",data)));
+    }
+    Some(error(404,"没有这个接口"))
+}
+
+fn serve(mut stream: TcpStream, reports:&mut Reports) -> io::Result<()> {
+    let timeout = Some(Duration::from_secs(4));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 2048];
+    let mut range = String::new();
+    let (status, body) = loop {
+        let count = stream.read(&mut buf)?;
+        if count == 0 { return Ok(()); }
+        bytes.extend_from_slice(&buf[..count]);
+        if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+            if end > 16384 { break error(431,"请求头过长"); }
+            let header = match std::str::from_utf8(&bytes[..end]) {
+                Ok(h) => h.to_string(),
+                Err(_) => break error(400,"请求无效"),
+            };
+            let mut length = None;
+            let mut invalid = false;
+            for line in header.lines().skip(1) {
+                if let Some((name,value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("transfer-encoding") { invalid = true; }
+                    if name.eq_ignore_ascii_case("content-length") {
+                        if length.is_some() { invalid = true; }
+                        length = value.trim().parse::<usize>().ok();
+                        if length.is_none() { invalid = true; }
+                    }
+                }
+            }
+            if invalid { break error(400,"请求长度无效"); }
+            let n = length.unwrap_or(0);
+            let uri = header.split_ascii_whitespace().nth(1).unwrap_or("").split('?').next().unwrap_or("");
+            if !header.starts_with("GET ") { *reports=[None,None]; }
+            range=stream::header(&header,"range").to_string();
+            if header.starts_with("POST ") && (uri=="/v1/inbox/upload" || (uri.starts_with("/v1/records/") && uri.ends_with("/files"))) {
+                if length.is_none() {break error(411,"请提供上传长度");}
+                let result=stream::upload(&mut stream,&header,&bytes[end+4..],n);
+                let _=scalar("@clear",&[]);
+                break result.unwrap_or_else(||error(400,"上传失败"));
+            }
+            let limit=match uri {
+                "/v1/sheets/upload"|"/v1/sheets/stash"|"/v1/sheets/scanned"|"/v1/paper/add"=>45000000,
+                "/v1/inbox/card"=>25000000, "/v1/camera/import"=>4000000, _=>1048576
+            };
+            if n > limit { break error(413,"请求内容过长"); }
+            let total = end + 4 + n;
+            while bytes.len() < total {
+                let more = stream.read(&mut buf)?;
+                if more == 0 { return Ok(()); }
+                bytes.extend_from_slice(&buf[..more]);
+            }
+            if bytes.len() != total { break error(400,"请求长度不符"); }
+            let text = match std::str::from_utf8(&bytes[end+4..]) {
+                Ok(b) => b,
+                Err(_) => break error(400,"请求内容无效"),
+            };
+            // JSON permits formatting whitespace. Keep invalid literal controls
+            // inside quoted strings out of the line-oriented SQLite protocol.
+            let normalized;
+            let text = if text.bytes().any(|b| b < 32) {
+                let mut quoted=false;
+                let mut escape=false;
+                normalized=text.chars().map(|c| {
+                    if escape { escape=false; }
+                    else if quoted && c=='\\' { escape=true; }
+                    else if c=='"' { quoted=!quoted; }
+                    if !quoted && matches!(c,'\t'|'\n'|'\r') { ' ' } else { c }
+                }).collect::<String>();
+                if normalized.bytes().any(|b| b<32) { break error(400,"请求内容无效"); }
+                normalized.as_str()
+            } else { text };
+            break dispatch(&header,text,reports).unwrap_or_else(|| error(500,"服务错误"));
+        }
+        if bytes.len() > 16384 { break error(431,"请求头过长"); }
+    };
+    if status==200 && (body.starts_with("@bytes:") || body.starts_with("@file:")) {
+        let result=stream::send(&mut stream,&body,&range);
+        let _=scalar("@clear",&[]);
+        return result;
+    }
+    write!(stream, "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",status,if status == 200 { "OK" } else { "Error" },body.len(),body)
+}
+
+fn main() {
+    let listener = TcpListener::bind("127.0.0.1:18782").unwrap();
+    let mut reports:Reports=[None,None];
+    loop {
+        if let Ok((stream, _)) = listener.accept() { let _ = serve(stream,&mut reports); }
+    }
+}

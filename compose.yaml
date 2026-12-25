@@ -1,0 +1,25 @@
+services:
+  coda:
+    platform: linux/amd64
+    build: .
+    restart: unless-stopped
+    environment:
+      CODA_ORIGIN: ${CODA_ORIGIN:-http://127.0.0.1:18779}
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:${CODA_PORT:-18779}:18779"
+    volumes:
+      - ledger:/data
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+    healthcheck:
+      test: ["CMD", "python", "deploy/health.py"]
+      interval: 20s
+      timeout: 6s
+      start_period: 8s
+      retries: 3
+volumes:
+  ledger:

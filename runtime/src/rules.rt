@@ -1,0 +1,39 @@
+#![dialect(Rattle)]
+// Predicates shared by ledger replay and schedule validation.
+#[total]
+pub fn reserve(remaining: i64, units: i64) -> i64
+    ensures debt { remaining ≤ℤ pos 0 → result ≡ pos 0 }
+    ensures empty { units ≤ℤ pos 0 → result ≡ pos 0 }
+    ensures enough { pos 0 <ℤ units → units ≤ℤ remaining → result ≡ units }
+    ensures short { pos 0 <ℤ remaining → remaining <ℤ units → result ≡ remaining }
+{
+    if remaining <= 0 || units <= 0 { 0 }
+    else if units <= remaining { units } else { remaining }
+}
+
+#[total]
+pub fn overlaps(a: u32, b: u32, c: u32, d: u32) -> bool
+    ensures hit { a < d → c < b → result ≡ true }
+    ensures before { b ≤ c → result ≡ false }
+    ensures after { d ≤ a → result ≡ false }
+{
+    a < d && c < b
+}
+
+#[total]
+pub fn blocks(teacher: u32, booked: u32) -> bool
+    ensures same { teacher ≡ booked → result ≡ true }
+    ensures both { booked ≡ 0 → result ≡ true }
+    ensures other { 0 < booked → teacher ≢ booked → result ≡ false }
+{
+    booked == 0 || teacher == booked
+}
+
+#[total]
+pub fn may_edit(current: u32, supplied: u32, cancelled: bool) -> bool
+    ensures stale { current ≢ supplied → result ≡ false }
+    ensures closed { cancelled ≡ true → result ≡ false }
+    ensures live { current ≡ supplied → cancelled ≡ false → result ≡ true }
+{
+    current == supplied && !cancelled
+}

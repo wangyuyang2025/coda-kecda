@@ -1,0 +1,340 @@
+#![dialect(Rust)]
+use super::{batch,Reply,bad,ok,run,conflict,scalar,query_name,error,replay};
+
+pub fn handles(path:&str)->bool {
+    matches!(path,"/v1/hours/history"|"/v1/hours/book"|"/v1/hours/renew-soon"|"/v1/hours/makeup-due"|"/v1/hours/changes"
+        |"/v1/hours/attend"|"/v1/hours/leave"|"/v1/hours/noshow"|"/v1/hours/opening"|"/v1/hours/pay"
+        |"/v1/hours/adjust"|"/v1/hours/void"|"/v1/hours/record"|"/v1/hours/batch"|"/v1/hours/edit")
+}
+
+fn balances(name:&str)->Option<String> {
+    replay::balances(&scalar(replay::SNAPSHOT,&[name,name])?,!name.is_empty())
+}
+
+// Write receipts use the 3.6 state_brief schema. Preserve JSON booleans and nulls.
+fn brief(name:&str)->Option<String> {
+    scalar("SELECT json_object('has_start',json(?1->'has_start'),'remaining',?1->>'remaining',
+        'pending',?1->>'pending','total',?1->>'total','unleft',?1->>'unleft')",&[&balances(name)?])
+}
+
+// Resolve the current allocation for an individual leave from the same replay as balance.
+fn leaves(name:&str)->Option<String> {
+    allocations(&scalar(replay::SNAPSHOT,&[name,name])?)
+}
+
+// Both reports use the same snapshot as the sessions in the caller's read transaction.
+pub fn reminders()->Option<(String,String)> {
+    let snap=scalar(replay::SNAPSHOT,&["",""])?;
+    let totals=replay::balances(&snap,false)?;
+    Some((scalar(RENEW,&[&totals])?,scalar(DUE,&[&totals,&allocations(&snap)?])?))
+}
+
+fn allocations(snap:&str)->Option<String> {
+    let mut allocations=String::from("[");
+    for line in snap.split('\x1e') {
+        if line.is_empty(){continue;}
+        let input=line.split('\x1f').nth(2)?;
+        let answer=replay::dispatch(&format!("ledger {}",input))?;
+        if let Some(entries)=answer.split('|').nth(3) {
+            for item in entries.split_whitespace() {
+                if allocations.len()>1 {allocations.push(',');}
+                allocations.push_str(&format!("[{}]",item.replace(':',",")));
+            }
+        }
+    }
+    allocations.push(']');
+    Some(allocations)
+}
+
+const HISTORY:&str="
+SELECT json_group_array(json_object('id',id,'kind',kind,'date',date,'units',units,'delta',delta,
+ 'time',time,'course',course,'teacher',teacher,'note',note,'target',target,'source',source,
+ 'voided',json(iif(EXISTS(SELECT 1 FROM ledger v WHERE v.kind='void' AND v.target=l.id),'true','false')))
+ ORDER BY date,sort_ts,seq) FROM ledger l WHERE student=?";
+const RENEW:&str="
+WITH b AS (SELECT value->>'student' n,value->>'remaining' r,value->>'pending' p,value->>'total' t,
+ value->>'paused' z FROM json_each(?))
+SELECT json_object('limit',2,'items',json_group_array(json_object('student',n,'remaining',r,'pending',p,
+ 'total',t,'owed',json(iif(t<0,'true','false')),'label',iif(t<0,'欠课','')) ORDER BY t,n)
+ FILTER(WHERE t<=2 AND z IS NULL),'paused_not_listed',count(*) FILTER(WHERE t<=2 AND z IS NOT NULL),
+ 'no_start',count(*) FILTER(WHERE t IS NULL)) FROM b";
+const DUE:&str="
+WITH b AS (SELECT value->>'student' n,value->>'pending' p,value->>'paused' z FROM json_each(?1))
+SELECT json_group_array(json_object('student',n,'pending',p,'paused',json(iif(z IS NULL,'false','true')),
+ 'leave_dates',(SELECT json_group_array(l.date ORDER BY j.key) FROM json_each(?2) j JOIN ledger l
+ ON l.seq=json_extract(j.value,'$[0]') WHERE l.student=n AND json_extract(j.value,'$[2]')>0))
+ ORDER BY p DESC,n) FROM b WHERE p>0";
+const SUMMARY:&str="
+WITH b AS (SELECT value a,value->>'student' n FROM json_each(?)),
+live AS (SELECT *,row_number() OVER(PARTITION BY student ORDER BY date,sort_ts,seq) rn
+ FROM h_live), ranked AS (SELECT *,max(iif(kind IN ('opening','payment'),rn,1)) OVER(PARTITION BY student) first FROM live),
+per AS (SELECT student,min(date) since,count(*) FILTER(WHERE kind='leave') lv,count(*) FILTER(WHERE kind='noshow') ns,
+ max(iif(rn=first AND kind IN ('opening','payment'),max(delta,0),0)) enrolled FROM ranked WHERE rn>=first GROUP BY student),
+allrows AS (SELECT student,max(date) last,count(*) cnt FROM ledger GROUP BY student)
+SELECT json_group_array(json_object('name',name,'balance',coalesce(a->>'remaining',0),'green',a->>'pending',
+ 'hasOpening',json(a->'has_start'),'paused',paused_since,'last',last,'count',coalesce(cnt,0),'leaveN',coalesce(lv,0),
+ 'noshowN',coalesce(ns,0),'leaveRate',round(lv*1.0/enrolled,3),'periodFrom',since,'enrolled',coalesce(enrolled,0),
+ 'owed',max(0,-coalesce(a->>'remaining',0)),'inRoster',json(iif(in_roster,'true','false'))) ORDER BY s.rowid)
+ FROM students s JOIN b ON name=n LEFT JOIN per p ON p.student=name LEFT JOIN allrows t ON t.student=name";
+const TXS:&str="
+SELECT json_group_array(json_object('id',l.id,'kind',l.kind,'student',l.student,'date',l.date,'units',l.units,
+ 'delta',iif(l.kind='leave' OR v.kind='leave',0,l.delta),'time',l.time,'course',l.course,'teacher',l.teacher,
+ 'note',coalesce(l.note,''),'target',l.target,'money',CASE WHEN l.money IS NOT NULL AND l.money!='' THEN cast(l.money AS NUMERIC)
+ WHEN l.kind='payment' AND json_valid(l.raw) THEN CASE WHEN json_type(l.raw,'$.money') IN ('real','integer') THEN l.raw->>'money' END END,
+ 'createdAt',l.created_at,'voided',json(iif(x.target IS NOT NULL,'true','false')),'source',l.source,'sign',sn.name)
+ ORDER BY l.seq DESC) FROM ledger l LEFT JOIN ledger v ON l.target=v.id
+ LEFT JOIN (SELECT DISTINCT target FROM ledger WHERE kind='void') x ON l.id=x.target LEFT JOIN h_sign sn ON sn.id=l.id";
+const SIGNS:&str="
+WITH RECURSIVE chain(id,ancestor) AS (SELECT id,id FROM ledger UNION SELECT c.id,
+ CASE WHEN json_valid(l.raw) THEN l.raw->>'moved_from' END FROM chain c JOIN ledger l ON l.id=c.ancestor
+ WHERE l.raw LIKE '%moved_from%' AND NOT EXISTS(SELECT 1 FROM evidence_links el JOIN evidence_names en
+ ON en.sha256=el.sha256 WHERE el.tx_id=c.ancestor AND el.role='sign' AND en.kind='sign_crop'))
+INSERT OR IGNORE INTO h_sign SELECT c.id,n.name FROM chain c JOIN evidence_links e ON c.ancestor=e.tx_id
+ JOIN evidence_names n ON n.sha256=e.sha256 WHERE e.role='sign' AND n.kind='sign_crop' ORDER BY e.id,n.id";
+const REVISION:&str="
+SELECT 'nk-'||substr(sha256(json_object('e',(SELECT count(*) FROM edits),
+ 'g',(SELECT json_group_array(json_array(student,date,time) ORDER BY student,date,time) FROM gap_dismissed),
+ 'l',(SELECT json_array(count(*),coalesce(max(seq),0)) FROM ledger),
+ 'p',(SELECT json_group_array(json_array(id,student,start,end,per_week,note,weeks) ORDER BY id) FROM packages),
+ 's',(SELECT json_group_array(json_array(name,paused_since,in_roster) ORDER BY rowid) FROM students))),1,16)";
+
+fn read(path:&str,query:&str)->Reply {
+    let mut name=String::new();
+    if !query.is_empty() {
+        if query.contains('&') || !query.starts_with("student=") {return bad("学生参数无效");}
+        name=match query_name(&query[8..]) { Some(v) if !v.is_empty()=>v,_=>return bad("学生参数无效") };
+        if scalar("SELECT 1 FROM students WHERE name=?",&[&name])? != "1" {return bad("学生不存在");}
+    }
+    match path {
+        "/v1/hours/history"=>if name.is_empty(){bad("缺学生")}else{ok(scalar(HISTORY,&[&name])?)},
+        "/v1/hours/changes"=>ok(scalar("SELECT json_object('changes',json_group_array(json_object('at',at,'student',student,
+            'label',label,'from',json(from_json),'to',json(to_json)) ORDER BY id DESC)) FROM edits WHERE ?1='' OR student=?1",&[&name])?),
+        "/v1/hours/renew-soon"=>ok(scalar(RENEW,&[&balances("")?])?),
+        "/v1/hours/makeup-due"=>ok(scalar(DUE,&[&balances("")?,&leaves("")?])?),
+        "/v1/hours/book"=>ok(summary()?),
+        _=>Some(error(405,"请求方法错误")),
+    }
+}
+
+// The transaction spans validation, replay, all line items and the receipt.
+const SETUP:&str="
+CREATE TEMP VIEW IF NOT EXISTS h_live AS SELECT * FROM ledger l WHERE kind!='void'
+ AND NOT EXISTS(SELECT 1 FROM ledger v WHERE v.kind='void' AND v.target=l.id);
+CREATE TEMP TABLE IF NOT EXISTS h_req(body,src,mode,old);
+CREATE TEMP VIEW IF NOT EXISTS h_item AS
+WITH data AS (SELECT *,body->>'kind' k,trim(body->>'student') n,body->>'date' d,
+ nullif(replace(trim(body->>'time'),'–','-'),'') span,trim(coalesce(body->>'note','')) memo,
+ coalesce(body->>'units',1) u,coalesce(body->>'client_id',body->>'id') cid FROM h_req)
+SELECT *,CASE k WHEN 'payment' THEN body->>'count' WHEN 'leave' THEN 0
+ WHEN 'lesson' THEN -u WHEN 'noshow' THEN -u ELSE body->>'delta' END amount,
+ k IN ('lesson','leave','noshow') attendance FROM data;
+DELETE FROM h_req";
+
+const INVALID:&str="
+SELECT CASE
+ WHEN json_type(body)!='object' OR k IS NULL OR k NOT IN ('lesson','leave','noshow','opening','payment','adjust') THEN '记录类型不对'
+ WHEN json_type(body,'$.student')!='text' OR NOT EXISTS(SELECT 1 FROM students WHERE name=n) THEN '学生不在名单里'
+ WHEN length(d) IS NOT 10 OR date(d,'+0 days') IS NOT d OR (mode!='simple' AND substr(d,1,4) NOT BETWEEN '2020' AND '2100') THEN '日期不对'
+ WHEN length(memo)>200 OR json_type(body,'$.note') NOT IN ('text','null') THEN '备注请控制在 200 字内'
+ WHEN span IS NOT NULL AND (span NOT GLOB '[0-2][0-9]:[0-5][0-9]-[0-2][0-9]:[0-5][0-9]' OR substr(span,7,2)>'23' OR substr(span,1,5)>=substr(span,7)) THEN '时段不对'
+ WHEN attendance AND (coalesce(json_type(body,'$.units'),'integer')!='integer' OR u NOT BETWEEN 1 AND iif(mode='simple',2147483647,2)) THEN '课时数不对'
+ WHEN k='payment' AND (json_type(body,'$.count') IS NOT 'integer' OR amount NOT BETWEEN 1 AND iif(mode='simple',2147483647,500)) THEN '缴费课时数不对'
+ WHEN k IN ('opening','adjust') AND (json_type(body,'$.delta') IS NOT 'integer' OR amount NOT BETWEEN -500 AND 500 OR (mode='simple' AND amount=0)) THEN '课时数不对'
+ WHEN k='adjust' AND (amount=0 OR (mode!='simple' AND memo='')) THEN '手动调整不能为零并且要写备注'
+ WHEN k='payment' AND coalesce(body->>'money','')!='' AND (json_type(body,'$.money') NOT IN ('integer','real')
+ OR body->>'money' NOT BETWEEN 0 AND 1000000 OR round(body->>'money',2)!=body->>'money') THEN '金额不对'
+ WHEN attendance AND (length(body->>'course')>80 OR length(body->>'teacher')>80 OR json_type(body,'$.teacher') NOT IN ('text','null') OR json_type(body,'$.course') NOT IN ('text','null')) THEN '课号或老师不对'
+ WHEN cid IS NOT NULL AND (typeof(cid)!='text' OR length(cid) NOT BETWEEN 8 AND 64 OR cid LIKE 'void-%' OR cid GLOB '*[^a-zA-Z0-9_-]*') THEN '记录编号无效'
+ ELSE '' END FROM h_item";
+const CONFLICT:&str="
+SELECT CASE
+ WHEN k='opening' AND EXISTS(SELECT 1 FROM h_live WHERE student=n AND kind='opening') THEN '这个学生已登记过起始余额'
+ WHEN NOT attendance THEN ''
+ WHEN (old IS NULL OR old->>'date'!=d OR coalesce(old->>'time','')!=coalesce(span,'')) AND EXISTS(
+    SELECT 1 FROM h_live WHERE student=n AND kind IN ('lesson','leave','noshow') AND date=d AND
+    (span IS NULL OR coalesce(time,'')='' OR (substr(time,1,5)<substr(span,7) AND substr(span,1,5)<substr(time,7)))) THEN '同一节课只算一次'
+ WHEN (old IS NULL OR old->>'date'!=d) AND EXISTS(SELECT 1 FROM h_live WHERE student=n AND kind='opening'
+    AND (date>d OR (date=d AND (id GLOB 'paper-*' OR id GLOB 'restart-*')))) THEN '这天的课已经算在起点里了'
+ WHEN k='lesson' AND old IS NULL AND EXISTS(SELECT 1 FROM packages WHERE student=n AND d BETWEEN start AND end)
+    THEN '这段时间是课包，按周扣'
+ ELSE '' END FROM h_item";
+
+const MATCH_COURSE:&str="
+SELECT json_object('course',max(course),'teacher',max(teacher)) FROM slots,h_item
+ WHERE date=d AND n IN (SELECT value FROM json_each(students))
+ AND (span IS NULL OR (start<substr(span,7) AND substr(span,1,5)<end)) HAVING count(*)=1";
+const WRITE:&str="
+INSERT INTO ledger(id,student,kind,date,units,delta,time,course,teacher,note,money,created_at,sort_ts,source)
+ SELECT 'tx-'||lower(hex(randomblob(6))),n,k,d,iif(attendance,u,NULL),amount,iif(attendance,span,NULL),
+ iif(attendance,coalesce(nullif(body->>'course',''),?1->>'course'),NULL),
+ iif(attendance,coalesce(nullif(body->>'teacher',''),?1->>'teacher'),NULL),nullif(memo,''),
+ CASE WHEN k='payment' AND coalesce(body->>'money','')!='' THEN cast(cast(body->>'money' AS NUMERIC) AS TEXT) END,
+ strftime('%Y-%m-%dT%H:%M:%S','now','+8 hours')||'+08:00',strftime('%Y-%m-%dT%H:%M:%S.000000','now'),src
+ FROM h_item RETURNING id";
+const OLD:&str="
+SELECT json_object('id',id,'student',student,'kind',kind,'date',date,'units',units,'delta',delta,
+ 'time',time,'course',course,'teacher',teacher,'note',note) FROM h_live WHERE id=? AND id NOT GLOB 'pkg-*'";
+const VOID:&str="
+INSERT INTO ledger(id,student,kind,date,delta,target,note,source,created_at,sort_ts)
+ SELECT 'tx-'||lower(hex(randomblob(6))),student,'void',date,-delta,id,nullif(?2,''),?3,
+ strftime('%Y-%m-%dT%H:%M:%S','now','+8 hours')||'+08:00',strftime('%Y-%m-%dT%H:%M:%S.000000','now')
+ FROM h_live WHERE id=?1 RETURNING id";
+
+fn insert(item:&str,src:&str,mode:&str,old:&str)->Reply {
+    run("DELETE FROM h_req")?;
+    scalar("INSERT INTO h_req VALUES(?,?,?,nullif(?,''))",&[item,src,mode,old])?;
+    let invalid=run(INVALID)?;
+    if !invalid.is_empty() {return bad(&invalid);}
+    let duplicate=run("SELECT iif(n=c.student AND k=c.kind AND d=l.date AND amount=l.delta
+        AND memo=coalesce(l.note,'') AND (NOT attendance OR (u=l.units AND span IS l.time))
+        AND (coalesce(body->>'course','')='' OR body->>'course'=l.course)
+        AND (coalesce(body->>'teacher','')='' OR body->>'teacher'=l.teacher)
+        AND (k!='payment' OR nullif(body->>'money','') IS cast(l.money AS NUMERIC)),c.tx,'!')
+        FROM h_item JOIN client_ids c ON c.client_id=cid LEFT JOIN ledger l ON l.id=c.tx")?;
+    if duplicate=="!" {return conflict("这条记录编号已经用过");}
+    if !duplicate.is_empty() {return Some((201,duplicate));}
+    let why=run(CONFLICT)?;
+    if !why.is_empty() {
+        if mode=="batch" && run("SELECT attendance FROM h_item")?=="1" {
+            return Some((202,scalar("SELECT json_quote(n||'：'||?) FROM h_item",&[&why])?));
+        }
+        return conflict(&why);
+    }
+    let mut course=String::new();
+    if mode!="simple" && run("SELECT attendance AND coalesce(body->>'course','')='' FROM h_item")?=="1" {
+        super::schedule::ready()?;
+        batch("DELETE FROM weeks; INSERT INTO weeks SELECT date(d,'-6 days','weekday 1') FROM h_item")?;
+        course=run(MATCH_COURSE)?;
+    }
+    if course.is_empty(){course=String::from("{}");}
+    let id=scalar(WRITE,&[&course])?;
+    if id.is_empty() || scalar("SELECT count(*) FROM ledger WHERE id=?",&[&id])?!="1"{return None;}
+    scalar("INSERT INTO client_ids(client_id,student,kind,tx,at) SELECT cid,n,k,?,strftime('%Y-%m-%dT%H:%M:%S+08:00','now','+8 hours') FROM h_item WHERE cid IS NOT NULL",&[&id])?;
+    Some((200,id))
+}
+
+fn edit(action:&str,body:&str,src:&str)->Reply {
+    let undo=action=="void";
+    let id=scalar("SELECT json_extract(?,?)",&[body,if undo {"$.tx"}else{"$.id"}])?;
+    let previous=scalar(OLD,&[&id])?;
+    if previous.is_empty() {return bad("找不到这一条（可能已经改过），请刷新");}
+    let name=scalar("SELECT ?->>'student'",&[&previous])?;
+    if undo {
+        if scalar("SELECT length(coalesce(?1->>'note',''))>200 OR json_type(?1,'$.note') NOT IN ('null','text')",&[body])?=="1" {return bad("备注过长");}
+        let note=scalar("SELECT ?->>'note'",&[body])?;
+        let tid=scalar(VOID,&[&id,&note,src])?;
+        if tid.is_empty() {return None;}
+        return ok(scalar("SELECT json_object('id',?,'target',?,'student',?,'state',json_remove(?,'$.unleft'))",&[&tid,&id,&name,&brief(&name)?])?);
+    }
+    if scalar("SELECT ?1->>'kind' IN ('opening','payment') OR coalesce(?2->>'student','') NOT IN ('',?1->>'student')",&[&previous,body])?=="1" {return bad("不能更改这条流水");}
+    let mode=scalar("SELECT coalesce(?->>'action','edit')",&[body])?;
+    let mut tid=String::new();
+    let mut label=String::from("删除");
+    if mode=="edit" {
+        if scalar("SELECT json_type(?1,'$.units') NOT IN ('integer') OR json_type(?1,'$.delta') NOT IN ('integer')",&[body])?=="1" {
+            return bad("课时数不对");
+        }
+        let item=scalar("WITH a AS (SELECT ?1 p,?2 b,coalesce(?2->>'kind',?1->>'kind') k)
+        SELECT json_object('student',p->>'student','kind',k,'date',coalesce(b->>'date',p->>'date'),
+        'time',coalesce(b->>'time',p->>'time'),'units',coalesce(b->>'units',p->>'units',1),
+        'delta',coalesce(b->>'delta',p->>'delta'),'note',substr(coalesce(p->>'note','')||
+        iif(k=p->>'kind','',' 改自'||(p->>'kind')),1,200),
+        'course',iif(coalesce(b->>'date',p->>'date')=p->>'date' AND coalesce(b->>'time','') IN ('',p->>'time'),p->>'course',NULL),
+        'teacher',iif(coalesce(b->>'date',p->>'date')=p->>'date' AND coalesce(b->>'time','') IN ('',p->>'time'),p->>'teacher',NULL))
+        FROM a WHERE k IN ('lesson','leave','noshow','adjust')",&[&previous,body])?;
+        if item.is_empty(){return bad("类型不对");}
+        if scalar(VOID,&[&id,"课时单改这一节",src])?.is_empty(){return None;}
+        let (code,result)=insert(&item,src,"edit",&previous)?;
+        if code!=200 {return Some((code,result));}
+        tid=result;
+        label=String::from("修改");
+    } else if mode=="delete" {
+        if scalar(VOID,&[&id,"课时单删除这一节",src])?.is_empty(){return None;}
+    } else if mode=="package" {
+        let n=scalar("SELECT ?1->>'perWeek' WHERE json_type(?1,'$.perWeek')='integer' AND ?1->>'perWeek' BETWEEN 1 AND 20",&[body])?;
+        if n.is_empty(){return bad("课包这周扣几节：1 到 20");}
+        let monday=scalar("SELECT date(?->>'date','-6 days','weekday 1')",&[&previous])?;
+        if scalar(VOID,&[&id,"课时单改成按课包扣",src])?.is_empty(){return None;}
+        let (code,result)=super::roster::add_week(&name,&monday,&n,src)?;
+        if code!=200{return Some((code,result));}
+        label=format!("改成按课包扣 {} 节",n);
+    } else {return bad("请求无效");}
+    scalar("WITH entries AS (SELECT id,json_object('kind',kind,'date',date,'time',coalesce(time,''),
+     'units',coalesce(units,1),'delta',delta) val FROM ledger WHERE id IN (?1,?2))
+     INSERT INTO edits(at,student,label,from_json,to_json,source)
+     VALUES(strftime('%Y-%m-%dT%H:%M:%S','now','+8 hours')||'+08:00',?3,?4,
+     (SELECT val FROM entries WHERE id=?1),(SELECT val FROM entries WHERE id=?2),?5)",&[&id,&tid,&name,&label,src])?;
+    ok(scalar("SELECT json_patch(json_object('action',?,'student',?,'voided',?),json_object('id',nullif(?,'')))",&[&mode,&name,&id,&tid])?)
+}
+
+fn write(action:&str,body:&str,src:&str)->Reply {
+    if scalar("SELECT json_valid(?)",&[body])? != "1" || scalar("SELECT json_type(?)",&[body])? != "object" {return bad("请求无效");}
+    if matches!(action,"pay"|"adjust"|"opening") && scalar("SELECT json_type(?1,'$.units') IS NOT 'integer'",&[body])?=="1" {
+        return bad("请填整数课时");
+    }
+    if action=="void" || action=="edit" { return edit(action,body,src); }
+    if action=="batch" {
+        let n=scalar("SELECT json_array_length(?1,'$.items') WHERE json_type(?1,'$.items')='array' AND (SELECT count(*) FROM json_each(?1))=1",&[body])?.parse::<usize>().unwrap_or(0);
+        if n==0 || n>300 {return bad("一次限 1 至 300 条");}
+        let mut added=0;
+        let mut ids=String::from("[]");
+        let mut skipped=String::from("[]");
+        for i in 0..n {
+            let item=scalar("SELECT json_extract(?,?)",&[body,&format!("$.items[{}]",i)])?;
+            if !item.starts_with('{'){return bad("请求无效");}
+            let (status,result)=insert(&item,src,"batch","")?;
+            if status==200 {added+=1;ids=scalar("SELECT json_insert(?,'$[#]',?)",&[&ids,&result])?;}
+            else if status==202 {skipped=scalar("SELECT json_insert(?,'$[#]',json(?))",&[&skipped,&result])?;}
+            else if status!=201 {return Some((status,result));}
+        }
+        return ok(format!("{{\"added\":{},\"skipped\":{},\"ids\":{}}}",added,skipped,ids));
+    }
+    let record=action=="record";
+    let item=if record {body.to_string()} else {
+        let k=match action {"pay"=>"payment","attend"=>"lesson",_=>action};
+        scalar("SELECT json_set(?1,'$.kind',?2,'$.date',coalesce(?1->>'date',date('now','+8 hours')),
+            '$.count',?1->>'units','$.delta',?1->>'units')",&[body,k])?
+    };
+    let (code,id)=insert(&item,src,if record {"record"}else{"simple"},"")?;
+    if code!=200 && code!=201 {return Some((code,id));}
+    let name=run("SELECT n FROM h_item")?;
+    let state=brief(&name)?;
+    if record {
+        return ok(scalar("SELECT json_object('id',?,'student',n,'kind',k,'state',json(?),'duplicate',json(?))
+            FROM h_item",&[&id,&state,if code==201 {"true"}else{"false"}])?);
+    }
+    let mut result=scalar("SELECT json_object('id',?,'student',n,'kind',k,'state',json(?),
+        'date',d,'units',iif(attendance,u,amount)) FROM h_item",&[&id,&state])?;
+    if action=="leave" {
+        result=scalar("SELECT coalesce((SELECT json_patch(json_set(?1,'$.leave',json_object('into_pending',j.value->>2,
+          'not_into_pending',j.value->>3)),json_object('note',CASE WHEN j.value->>3>0 THEN
+          '未进待补课 '||(j.value->>3)||' 课时（没有已付的课可补）' END)) FROM json_each(?2) j JOIN ledger l ON l.seq=(j.value->>0) WHERE l.id=?3),?1)",
+          &[&result,&leaves(&name)?,&id])?;
+    }
+    ok(result)
+}
+
+pub fn route(method:&str,path:&str,query:&str,body:&str,key:&str)->Reply {
+    let action=path.rsplit('/').next()?;
+    let get=matches!(action,"book"|"history"|"changes"|"renew-soon"|"makeup-due");
+    if (get && method!="GET") || (!get && method!="POST"){return Some(error(405,"请求方法错误"));}
+    if run(if get {"BEGIN"}else{"BEGIN IMMEDIATE"}).is_none(){return Some(error(503,"账本忙，请重试"));}
+    super::finish(request(get,path,action,query,body,key))
+}
+
+fn request(get:bool,path:&str,action:&str,query:&str,body:&str,key:&str)->Reply {
+    let src=scalar("SELECT CASE WHEN role='view' THEN 'view' WHEN role='desktop' THEN 'desktop:'||no
+      WHEN role IN ('admin','full') THEN 'phone:'||no END FROM phones WHERE revoked_at IS NULL AND key_hash=sha256(?)",&[key])?;
+    if src.is_empty(){return Some(error(401,"没有配对"));}
+    if src=="view" && !get {return Some(error(403,"这台设备只能看"));}
+    batch(SETUP)?;
+    if get {read(path,query)} else {write(action,body,&src)}
+}
+
+pub fn summary()->Option<String> {
+    batch(SETUP)?;
+    batch("CREATE TEMP TABLE IF NOT EXISTS h_sign(id PRIMARY KEY,name); DELETE FROM h_sign")?;
+    if run("SELECT count(*) FROM sqlite_master WHERE name IN ('evidence_names','evidence_links')")?=="2" {run(SIGNS)?;}
+    let students=scalar(SUMMARY,&[&balances("")?])?;
+    Some(format!("{{\"students\":{},\"transactions\":{},\"revision\":\"{}\"}}",students,run(TXS)?,run(REVISION)?))
+}
